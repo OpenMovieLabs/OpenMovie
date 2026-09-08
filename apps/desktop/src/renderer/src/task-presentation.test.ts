@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import type { Task } from '@openmovie/contracts';
 
-import { taskResponseText, visibleExecutionSteps } from './task-presentation.js';
+import {
+  completedVideoGenerationCount,
+  taskErrorSummary,
+  taskElapsedText,
+  taskResponseText,
+  visibleExecutionSteps,
+} from './task-presentation.js';
 
 const task = (overrides: Partial<Task>): Task => ({
   id: 'task-1',
@@ -16,6 +22,36 @@ const task = (overrides: Partial<Task>): Task => ({
 });
 
 describe('task presentation', () => {
+  it('distinguishes an image inactivity timeout from a bounded planning timeout', () => {
+    expect(
+      taskErrorSummary(
+        'Codex image generation made no progress for 5 minutes and was stopped',
+        'zh-CN',
+      ),
+    ).toContain('重试本张或继续生成剩余资源');
+    expect(
+      taskErrorSummary('Codex call exceeded its 5-minute limit and was stopped', 'zh-CN'),
+    ).toContain('缩小任务范围');
+    expect(
+      taskErrorSummary(
+        'Codex call exceeded its 5-minute limit and was stopped',
+        'zh-CN',
+        task({
+          steps: [
+            {
+              id: 'step-image',
+              kind: 'image.generate',
+              title: 'Generate storyboard 2/8',
+              input: {},
+              status: 'failed',
+              attempt: 1,
+            },
+          ],
+        }),
+      ),
+    ).toContain('重试本张或继续生成剩余资源');
+  });
+
   it('shows the conversational summary instead of internal plan JSON', () => {
     const result = taskResponseText(
       task({
@@ -127,5 +163,55 @@ describe('task presentation', () => {
         'zh-CN',
       ),
     ).toContain('右侧资源区');
+  });
+
+  it('counts only completed video generation steps for incremental resource refreshes', () => {
+    expect(
+      completedVideoGenerationCount(
+        task({
+          steps: [
+            {
+              id: 'video-complete',
+              kind: 'video.generate',
+              title: 'Generate video 1/3',
+              input: {},
+              status: 'succeeded',
+              attempt: 1,
+            },
+            {
+              id: 'video-running',
+              kind: 'video.generate',
+              title: 'Generate video 2/3',
+              input: {},
+              status: 'running',
+              attempt: 1,
+            },
+            {
+              id: 'image-complete',
+              kind: 'image.generate',
+              title: 'Generate an image Take',
+              input: {},
+              status: 'succeeded',
+              attempt: 1,
+            },
+          ],
+        }),
+      ),
+    ).toBe(1);
+  });
+
+  it('shows live and final media task durations', () => {
+    expect(
+      taskElapsedText(
+        task({ status: 'running', updatedAt: '2026-08-26T00:00:03.000Z' }),
+        Date.parse('2026-08-26T00:01:05.000Z'),
+      ),
+    ).toBe('01:05');
+    expect(
+      taskElapsedText(
+        task({ status: 'succeeded', updatedAt: '2026-08-26T01:02:03.000Z' }),
+        Date.parse('2026-08-26T02:00:00.000Z'),
+      ),
+    ).toBe('1:02:03');
   });
 });

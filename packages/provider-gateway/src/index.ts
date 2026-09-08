@@ -1,5 +1,42 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { deflateSync } from 'node:zlib';
+
+const FAKE_VIDEO_MP4_BASE64 = [
+  'AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAYybW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAPoAAQAAAQAA',
+  'AAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAA',
+  'Ash0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAAPoAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAA',
+  'AAAAAAAAAAAAAABAAAAAAEAAAABAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAD6AAAEAAABAAAAAAJAbWRpYQAAACBtZGhk',
+  'AAAAAAAAAAAAAAAAAAAwAAAADABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAAB621p',
+  'bmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAatzdGJsAAAAv3N0c2QA',
+  'AAAAAAAAAQAAAK9hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAQABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDAgbGli',
+  'eDI2NAAAAAAAAAAAAAAAGP//AAAANWF2Y0MBZAAK/+EAGGdkAAqs2UQmwEQAAAMABAAAAwDAPEiWWAEABmjr48siwP34+AAAAAAQ',
+  'cGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAABkIAAAZCAAAAAYc3R0cwAAAAAAAAABAAAABgAAAgAAAAAUc3RzcwAAAAAAAAABAAAA',
+  'AQAAAEBjdHRzAAAAAAAAAAYAAAABAAAEAAAAAAEAAAoAAAAAAQAABAAAAAABAAAAAAAAAAEAAAIAAAAAAQAABAAAAAAoc3RzYwAA',
+  'AAAAAAACAAAAAQAAAAIAAAABAAAAAgAAAAEAAAABAAAALHN0c3oAAAAAAAAAAAAAAAYAAALbAAAADgAAAAwAAAAMAAAADAAAABQA',
+  'AAAkc3RjbwAAAAAAAAAFAAAGYgAACWIAAAl6AAAJkgAACaoAAAKVdHJhawAAAFx0a2hkAAAAAwAAAAAAAAAAAAAAAgAAAAAAAAD6',
+  'AAAAAAAAAAAAAAABAQAAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAJGVkdHMAAAAcZWxz',
+  'dAAAAAAAAAABAAAA+gAABAAAAQAAAAACDW1kaWEAAAAgbWRoZAAAAAAAAAAAAAAAAAAAu4AAADLgVcQAAAAAAC1oZGxyAAAAAAAA',
+  'AABzb3VuAAAAAAAAAAAAAAAAU291bmRIYW5kbGVyAAAAAbhtaW5mAAAAEHNtaGQAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAA',
+  'AAAAAQAAAAx1cmwgAAAAAQAAAXxzdGJsAAAAfnN0c2QAAAAAAAAAAQAAAG5tcDRhAAAAAAAAAAEAAAAAAAAAAAACABAAAAAAu4AA',
+  'AAAAADZlc2RzAAAAAAOAgIAlAAIABICAgBdAFQAAAAAB9AAAAArwBYCAgAURkFblAAaAgIABAgAAABRidHJ0AAAAAAAB9AAAAArw',
+  'AAAAIHN0dHMAAAAAAAAAAgAAAAwAAAQAAAAAAQAAAuAAAAA0c3RzYwAAAAAAAAADAAAAAQAAAAEAAAABAAAAAgAAAAIAAAABAAAA',
+  'BQAAAAYAAAABAAAASHN0c3oAAAAAAAAAAAAAAA0AAAAXAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAA',
+  'AAYAAAAGAAAAJHN0Y28AAAAAAAAABQAACUsAAAluAAAJhgAACZ4AAAm+AAAAGnNncGQBAAAAcm9sbAAAAAIAAAAB//8AAAAcc2Jn',
+  'cAAAAAByb2xsAAAAAQAAAA0AAAABAAAAYXVkdGEAAABZbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAA',
+  'AAAsaWxzdAAAACSpdG9vAAAAHGRhdGEAAAABAAAAAExhdmY2MS43LjEwMAAAAAhmcmVlAAADiG1kYXQAAAKuBgX//6rcRem95tlI',
+  't5Ys2CDZI+7veDI2NCAtIGNvcmUgMTY0IHIzMTkwIDdlZDc1M2IgLSBILjI2NC9NUEVHLTQgQVZDIGNvZGVjIC0gQ29weWxlZnQg',
+  'MjAwMy0yMDI0IC0gaHR0cDovL3d3dy52aWRlb2xhbi5vcmcveDI2NC5odG1sIC0gb3B0aW9uczogY2FiYWM9MSByZWY9MyBkZWJs',
+  'b2NrPTE6MDowIGFuYWx5c2U9MHgzOjB4MTEzIG1lPWhleCBzdWJtZT03IHBzeT0xIHBzeV9yZD0xLjAwOjAuMDAgbWl4ZWRfcmVm',
+  'PTEgbWVfcmFuZ2U9MTYgY2hyb21hX21lPTEgdHJlbGxpcz0xIDh4OGRjdD0xIGNxbT0wIGRlYWR6b25lPTIxLDExIGZhc3RfcHNr',
+  'aXA9MSBjaHJvbWFfcXBfb2Zmc2V0PS0yIHRocmVhZHM9MiBsb29rYWhlYWRfdGhyZWFkcz0xIHNsaWNlZF90aHJlYWRzPTAgbnI9',
+  'MCBkZWNpbWF0ZT0xIGludGVybGFjZWQ9MCBibHVyYXlfY29tcGF0PTAgY29uc3RyYWluZWRfaW50cmE9MCBiZnJhbWVzPTMgYl9w',
+  'eXJhbWlkPTIgYl9hZGFwdD0xIGJfYmlhcz0wIGRpcmVjdD0xIHdlaWdodGI9MSBvcGVuX2dvcD0wIHdlaWdodHA9MiBrZXlpbnQ9',
+  'MjUwIGtleWludF9taW49MjQgc2NlbmVjdXQ9NDAgaW50cmFfcmVmcmVzaD0wIHJjX2xvb2thaGVhZD00MCByYz1jcmYgbWJ0cmVl',
+  'PTEgY3JmPTIzLjAgcWNvbXA9MC42MCBxcG1pbj0wIHFwbWF4PTY5IHFwc3RlcD00IGlwX3JhdGlvPTEuNDAgYXE9MToxLjAwAIAA',
+  'AAAlZYiEADf//uED+BTV6x5g8eBQNVy5G3Eo6fIA1vE5v/kTEDNdcQAAAApBmiRsQv/+jNNg3gIATGF2YzYxLjE5LjEwMABCIAjB',
+  'GDgAAAAIQZ5CeIX/CbkhEARgjBwhEARgjBwAAAAIAZ5hdEK/DDghEARgjBwhEARgjBwAAAAIAZ5jakK/DDkhEARgjBwhEARgjBwA',
+  'AAAQQZplSahBaJlMCFf//jiNwSEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHCEQBGCMHA==',
+].join('');
 
 export type ProviderCapability =
   | 'text.generate'
@@ -83,10 +120,13 @@ export type GenerateVideoRequest = {
   model: string;
   prompt: string;
   mode: 'text_to_video' | 'image_to_video' | 'video_to_video' | 'extend' | 'edit';
+  tier?: 'fast' | 'standard' | 'quality';
+  promptOptimization?: 'auto' | 'enhance' | 'raw';
   durationSeconds?: number;
   aspectRatio?: string;
   resolution?: string;
   firstFrameUrl?: string;
+  referenceImageUrls?: string[];
   sourceVideoUrl?: string;
   seed?: number;
   signal?: AbortSignal;
@@ -341,7 +381,7 @@ export class FakeProvider implements ModelProvider {
     if (!stored) return Promise.reject(new Error(`Fake video job not found: ${jobId}`));
     if (stored.job.status !== 'succeeded')
       return Promise.reject(new Error(`Fake video job is ${stored.job.status}`));
-    const bytes = Uint8Array.from(Buffer.from('AAAAHGZ0eXBtcDQyAAAAAG1wNDJpc29t', 'base64'));
+    const bytes = Uint8Array.from(Buffer.from(FAKE_VIDEO_MP4_BASE64, 'base64'));
     return Promise.resolve([
       {
         bytes,
@@ -665,6 +705,7 @@ export type HttpVideoJobProviderOptions = {
   baseUrl: string;
   apiKey: string;
   path?: string;
+  adapter?: 'generic' | 'vgenv';
   headers?: Record<string, string>;
   fetch?: typeof fetch;
 };
@@ -680,20 +721,67 @@ export class HttpVideoJobProvider implements ModelProvider {
   }
 
   async submitVideo(request: GenerateVideoRequest): Promise<ProviderJob> {
+    const isVgenv = this.options.adapter === 'vgenv';
+    const prompt = request.prompt.trim();
+    if (isVgenv && (prompt.length < 5 || prompt.length > 30_000)) {
+      throw new Error('VGenV prompt must contain 5–30000 characters');
+    }
     const response = await this.request(this.options.path ?? 'videos', {
       method: 'POST',
       ...(request.signal ? { signal: request.signal } : {}),
+      ...(isVgenv
+        ? {
+            headers: {
+              'idempotency-key':
+                typeof request.extensions?.idempotencyKey === 'string'
+                  ? request.extensions.idempotencyKey
+                  : randomUUID(),
+            },
+          }
+        : {}),
       body: JSON.stringify({
         model: request.model,
-        prompt: request.prompt,
-        mode: request.mode,
-        ...(request.durationSeconds === undefined ? {} : { duration: request.durationSeconds }),
-        ...(request.aspectRatio ? { aspect_ratio: request.aspectRatio } : {}),
-        ...(request.resolution ? { resolution: request.resolution } : {}),
-        ...(request.firstFrameUrl ? { first_frame: request.firstFrameUrl } : {}),
-        ...(request.sourceVideoUrl ? { source_video: request.sourceVideoUrl } : {}),
+        ...(isVgenv
+          ? {
+              tier: request.tier ?? 'fast',
+              prompt_optimization: { mode: request.promptOptimization ?? 'auto' },
+            }
+          : {}),
+        prompt,
+        ...(isVgenv ? {} : { mode: request.mode }),
+        ...(request.durationSeconds === undefined
+          ? {}
+          : {
+              duration: isVgenv
+                ? Math.min(15, Math.max(4, Math.round(request.durationSeconds)))
+                : request.durationSeconds,
+            }),
+        ...(request.aspectRatio || isVgenv ? { aspect_ratio: request.aspectRatio ?? '16:9' } : {}),
+        ...(request.resolution || isVgenv ? { resolution: request.resolution ?? '480p' } : {}),
+        ...(request.firstFrameUrl
+          ? isVgenv
+            ? {
+                frame_images: [
+                  {
+                    type: 'image_url',
+                    image_url: { url: request.firstFrameUrl },
+                    frame_type: 'first_frame',
+                  },
+                ],
+              }
+            : { first_frame: request.firstFrameUrl }
+          : {}),
+        ...(isVgenv && !request.firstFrameUrl && request.referenceImageUrls?.length
+          ? {
+              reference_images: request.referenceImageUrls.slice(0, 9).map((url) => ({
+                type: 'image_url',
+                image_url: { url },
+              })),
+            }
+          : {}),
+        ...(!isVgenv && request.sourceVideoUrl ? { source_video: request.sourceVideoUrl } : {}),
         ...(request.seed === undefined ? {} : { seed: request.seed }),
-        ...(request.extensions ?? {}),
+        ...(!isVgenv ? (request.extensions ?? {}) : {}),
       }),
     });
     const value = (await response.json()) as { id?: string; job_id?: string; status?: string };
@@ -795,9 +883,12 @@ export class HttpVideoJobProvider implements ModelProvider {
   }
 
   async cancelVideo(jobId: string): Promise<ProviderJob> {
-    await this.request(`${this.options.path ?? 'videos'}/${encodeURIComponent(jobId)}/cancel`, {
-      method: 'POST',
-    });
+    await this.request(
+      this.options.adapter === 'vgenv'
+        ? `${this.options.path ?? 'videos'}/${encodeURIComponent(jobId)}`
+        : `${this.options.path ?? 'videos'}/${encodeURIComponent(jobId)}/cancel`,
+      { method: this.options.adapter === 'vgenv' ? 'DELETE' : 'POST' },
+    );
     const previous = this.jobs.get(jobId);
     const now = new Date().toISOString();
     const job: ProviderJob = {
@@ -828,7 +919,26 @@ export class HttpVideoJobProvider implements ModelProvider {
         ...init.headers,
       },
     });
-    if (!response.ok) throw new Error(`Video Provider HTTP ${response.status}`);
+    if (!response.ok) {
+      const fallback = `Video Provider HTTP ${response.status}`;
+      if (this.options.adapter !== 'vgenv') throw new Error(fallback);
+      let message =
+        response.status === 413
+          ? 'VGenV rejected an oversized reference-image request. Reduce or compress the supplied images and retry.'
+          : fallback;
+      try {
+        const value = (await response.json()) as { code?: string; message?: unknown };
+        const detail = Array.isArray(value.message)
+          ? value.message.map(String).join('; ')
+          : typeof value.message === 'string'
+            ? value.message
+            : undefined;
+        if (detail) message = value.code ? `${value.code}: ${detail}` : detail;
+      } catch {
+        // Preserve the status-specific fallback when the service does not return JSON.
+      }
+      throw new Error(message);
+    }
     return response;
   }
 

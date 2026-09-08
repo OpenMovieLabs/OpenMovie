@@ -1,17 +1,43 @@
+import { createHash } from 'node:crypto';
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { JsonLineRpcPeer } from './json-rpc.js';
 
 const execFileAsync = promisify(execFile);
 
-export type HarnessHealth = { available: boolean; version?: string; error?: string };
+export type HarnessHealth = {
+  available: boolean;
+  version?: string;
+  executablePath?: string;
+  error?: string;
+};
 export type AgentEvent = { method: string; params: unknown };
 export type CodexTurnResult = {
   threadId: string;
   turnId: string;
   status: 'completed' | 'interrupted' | 'failed';
   text: string;
+  images?: CodexImageGenerationItem[];
+};
+export type CodexImageGenerationItem = {
+  status: string;
+  revisedPrompt: string | null;
+  result: string;
+  transparentBackground?: boolean;
+  savedPath?: string;
+  failure?: { type: string; limitId?: string; resetsAt?: number | null } | null;
+};
+export type CodexGeneratedImageResult = {
+  bytes: Uint8Array;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  model: 'gpt-image-2';
+  revisedPrompt: string | null;
+  requestHash: string;
+  savedPath?: string;
 };
 export type DynamicToolSpec = {
   type: 'function';
@@ -27,9 +53,47 @@ export type ClaudeTurnResult = {
   costUsd?: number;
 };
 
+export function codexCommandCandidates(
+  command: string,
+  environment: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  userHome = homedir(),
+): string[] {
+  if (command !== 'codex') return [command];
+  const executableName = platform === 'win32' ? 'codex.exe' : 'codex';
+  const pathCandidates = (environment.PATH ?? '')
+    .split(delimiter)
+    .filter(Boolean)
+    .map((directory) => join(directory, executableName));
+  const candidates = [
+    environment.OPENMOVIE_CODEX_PATH,
+    environment.CODEX_CLI_PATH,
+    ...pathCandidates,
+    environment.CODEX_INSTALL_DIR ? join(environment.CODEX_INSTALL_DIR, executableName) : undefined,
+  ];
+  if (platform === 'win32' && environment.LOCALAPPDATA) {
+    candidates.push(
+      join(environment.LOCALAPPDATA, 'Programs', 'OpenAI', 'Codex', 'bin', executableName),
+    );
+  } else {
+    candidates.push(join(userHome, '.local', 'bin', executableName));
+  }
+  if (platform === 'darwin') {
+    candidates.push(
+      '/opt/homebrew/bin/codex',
+      '/usr/local/bin/codex',
+      '/Applications/ChatGPT.app/Contents/Resources/codex',
+      join(userHome, 'Applications', 'ChatGPT.app', 'Contents', 'Resources', 'codex'),
+    );
+  }
+  candidates.push(command);
+  return [...new Set(candidates.filter((value): value is string => Boolean(value)))];
+}
+
 export class CodexAppServerAdapter {
   private child: ChildProcessWithoutNullStreams | undefined;
   private peer: JsonLineRpcPeer | undefined;
+  private resolvedCommand: string | undefined;
   private readonly listeners = new Set<(event: AgentEvent) => void>();
   private readonly dynamicToolHandlers = new Map<string, DynamicToolHandler>();
 
@@ -39,19 +103,46 @@ export class CodexAppServerAdapter {
   ) {}
 
   async detect(): Promise<HarnessHealth> {
-    try {
-      const result = await execFileAsync(this.command, [...this.argumentPrefix, '--version'], {
-        timeout: 5_000,
-      });
-      return { available: true, version: result.stdout.trim() };
-    } catch (error) {
-      return { available: false, error: error instanceof Error ? error.message : String(error) };
+    const errors: string[] = [];
+    for (const command of codexCommandCandidates(this.command)) {
+      try {
+        const result = await execFileAsync(command, [...this.argumentPrefix, '--version'], {
+          timeout: 5_000,
+        });
+        const version = result.stdout.trim() || result.stderr.trim();
+        if (this.command === 'codex' && !/^codex(?:-cli)?\s+\S+/i.test(version)) {
+          throw new Error(`Executable did not identify itself as Codex: ${command}`);
+        }
+        if (this.command === 'codex') {
+          const capability = await execFileAsync(
+            command,
+            [...this.argumentPrefix, 'app-server', '--help'],
+            { timeout: 5_000 },
+          );
+          const help = `${capability.stdout}\n${capability.stderr}`;
+          if (!/codex app-server/i.test(help)) {
+            throw new Error(`Codex executable does not expose app-server: ${command}`);
+          }
+        }
+        const executablePath = await realpath(command).catch(() => command);
+        this.resolvedCommand = executablePath;
+        return { available: true, version, executablePath };
+      } catch (error) {
+        errors.push(`${command}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
+    return { available: false, error: errors.at(-1) ?? 'Codex executable was not found' };
   }
 
   async start(): Promise<void> {
     if (this.child) return;
-    const child = spawn(this.command, [...this.argumentPrefix, 'app-server', '--stdio'], {
+    if (!this.resolvedCommand) {
+      const health = await this.detect();
+      if (!health.available || !this.resolvedCommand) {
+        throw new Error(health.error ?? 'Codex executable was not found');
+      }
+    }
+    const child = spawn(this.resolvedCommand, [...this.argumentPrefix, 'app-server', '--stdio'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: process.env,
     });
@@ -129,11 +220,13 @@ export class CodexAppServerAdapter {
     threadId: string,
     text: string,
     outputSchema?: Record<string, unknown>,
+    effort?: string,
   ): Promise<unknown> {
     return this.requirePeer().request('turn/start', {
       threadId,
       input: [{ type: 'text', text }],
       ...(outputSchema ? { outputSchema } : {}),
+      ...(effort ? { effort } : {}),
     });
   }
 
@@ -143,22 +236,29 @@ export class CodexAppServerAdapter {
     model?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
+    inactivityTimeoutMs?: number;
     dynamicTools?: DynamicToolSpec[];
     onToolCall?: DynamicToolHandler;
     outputSchema?: Record<string, unknown>;
+    effort?: string;
   }): Promise<CodexTurnResult> {
     await this.start();
     const threadId = await this.startThread(input.cwd, input.model, input.dynamicTools);
     if (input.onToolCall) this.dynamicToolHandlers.set(threadId, input.onToolCall);
     let turnId: string | undefined;
     const messages: string[] = [];
+    const images: CodexImageGenerationItem[] = [];
     const timeoutMs = input.timeoutMs ?? 10 * 60_000;
+    const inactivityTimeoutMs = input.inactivityTimeoutMs ?? 0;
     return new Promise<CodexTurnResult>((resolve, reject) => {
       let settled = false;
+      let timeout: NodeJS.Timeout | undefined;
+      let inactivityTimeout: NodeJS.Timeout | undefined;
       const finish = (work: () => void): void => {
         if (settled) return;
         settled = true;
-        clearTimeout(timeout);
+        if (timeout) clearTimeout(timeout);
+        if (inactivityTimeout) clearTimeout(inactivityTimeout);
         unsubscribe();
         this.dynamicToolHandlers.delete(threadId);
         input.signal?.removeEventListener('abort', abort);
@@ -168,16 +268,71 @@ export class CodexAppServerAdapter {
         if (turnId) void this.interrupt(threadId, turnId).catch(() => undefined);
         finish(() => reject(new DOMException('Codex turn cancelled', 'AbortError')));
       };
+      const startTimeout = (): void => {
+        if (timeoutMs <= 0 || settled) return;
+        timeout = setTimeout(() => {
+          if (turnId) void this.interrupt(threadId, turnId).catch(() => undefined);
+          const limit = timeoutMs === 5 * 60_000 ? '5-minute' : `${String(timeoutMs)}ms`;
+          finish(() => reject(new Error(`Codex call exceeded its ${limit} limit and was stopped`)));
+        }, timeoutMs);
+      };
+      const resetInactivityTimeout = (): void => {
+        if (inactivityTimeout) clearTimeout(inactivityTimeout);
+        if (inactivityTimeoutMs <= 0 || settled) return;
+        inactivityTimeout = setTimeout(() => {
+          if (turnId) void this.interrupt(threadId, turnId).catch(() => undefined);
+          const limit =
+            inactivityTimeoutMs === 5 * 60_000 ? '5 minutes' : `${String(inactivityTimeoutMs)}ms`;
+          finish(() =>
+            reject(new Error(`Codex call made no progress for ${limit} and was stopped`)),
+          );
+        }, inactivityTimeoutMs);
+      };
       const unsubscribe = this.onEvent((event) => {
         if (typeof event.params !== 'object' || event.params === null) return;
         const params = event.params as Record<string, unknown>;
         if (params.threadId !== threadId) return;
+        resetInactivityTimeout();
         if (event.method === 'item/completed') {
           const item = params.item;
           if (typeof item === 'object' && item !== null) {
             const record = item as Record<string, unknown>;
             if (record.type === 'agentMessage' && typeof record.text === 'string') {
               messages.push(record.text);
+            } else if (
+              record.type === 'imageGeneration' &&
+              typeof record.status === 'string' &&
+              typeof record.result === 'string'
+            ) {
+              images.push({
+                status: record.status,
+                revisedPrompt:
+                  typeof record.revisedPrompt === 'string' ? record.revisedPrompt : null,
+                result: record.result,
+                ...(typeof record.transparentBackground === 'boolean'
+                  ? { transparentBackground: record.transparentBackground }
+                  : {}),
+                ...(typeof record.savedPath === 'string' ? { savedPath: record.savedPath } : {}),
+                ...(typeof record.failure === 'object' && record.failure !== null
+                  ? {
+                      failure: {
+                        type:
+                          'type' in record.failure && typeof record.failure.type === 'string'
+                            ? record.failure.type
+                            : 'unknown',
+                        ...('limitId' in record.failure &&
+                        typeof record.failure.limitId === 'string'
+                          ? { limitId: record.failure.limitId }
+                          : {}),
+                        ...('resetsAt' in record.failure &&
+                        (typeof record.failure.resetsAt === 'number' ||
+                          record.failure.resetsAt === null)
+                          ? { resetsAt: record.failure.resetsAt }
+                          : {}),
+                      },
+                    }
+                  : {}),
+              });
             }
           }
           return;
@@ -202,20 +357,24 @@ export class CodexAppServerAdapter {
           finish(() => reject(new Error(message)));
         } else {
           finish(() =>
-            resolve({ threadId, turnId: record.id as string, status, text: messages.join('\n\n') }),
+            resolve({
+              threadId,
+              turnId: record.id as string,
+              status,
+              text: messages.join('\n\n'),
+              ...(images.length > 0 ? { images } : {}),
+            }),
           );
         }
       });
-      const timeout = setTimeout(() => {
-        if (turnId) void this.interrupt(threadId, turnId).catch(() => undefined);
-        finish(() => reject(new Error(`Codex turn timed out after ${String(timeoutMs)}ms`)));
-      }, timeoutMs);
+      startTimeout();
+      resetInactivityTimeout();
       input.signal?.addEventListener('abort', abort, { once: true });
       if (input.signal?.aborted) {
         abort();
         return;
       }
-      void this.startTurn(threadId, input.text, input.outputSchema).then(
+      void this.startTurn(threadId, input.text, input.outputSchema, input.effort).then(
         (result) => {
           if (typeof result !== 'object' || result === null || !('turn' in result)) {
             finish(() => reject(new Error('Codex did not return a turn')));
@@ -232,6 +391,80 @@ export class CodexAppServerAdapter {
           finish(() => reject(error instanceof Error ? error : new Error(String(error)))),
       );
     });
+  }
+
+  async generateImage(input: {
+    cwd: string;
+    prompt: string;
+    width: number;
+    height: number;
+    referenceImagePaths?: string[];
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    inactivityTimeoutMs?: number;
+  }): Promise<CodexGeneratedImageResult> {
+    const request = {
+      prompt: input.prompt,
+      width: input.width,
+      height: input.height,
+      referenceImagePaths: input.referenceImagePaths ?? [],
+    };
+    const referenceInstructions = input.referenceImagePaths?.length
+      ? [
+          'This is reference-guided generation. Inspect every local reference image before generating.',
+          `Reference image paths: ${JSON.stringify(input.referenceImagePaths)}`,
+          'Pass those exact paths to image_gen as referenced_image_paths. Do not generate without attaching them.',
+          "For a storyboard handoff, treat the preceding sheet's BEAT 04 END FRAME (the bottom-right outgoing frame) as the authoritative visual anchor for the new sheet's BEAT 01 START FRAME. Preserve identity, wardrobe, props, positions, screen direction, light, camera axis, and emotional state.",
+        ]
+      : [];
+    let turn: CodexTurnResult;
+    try {
+      turn = await this.runTurn({
+        cwd: input.cwd,
+        text: [
+          '$imagegen',
+          'Generate exactly one image for an OpenMovie Take.',
+          `Canvas: ${String(input.width)}x${String(input.height)} pixels.`,
+          ...referenceInstructions,
+          `Prompt: ${input.prompt}`,
+          'Do not modify project files. Return the generated image only.',
+        ].join('\n'),
+        ...(input.signal ? { signal: input.signal } : {}),
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        ...(input.inactivityTimeoutMs === undefined
+          ? {}
+          : { inactivityTimeoutMs: input.inactivityTimeoutMs }),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Codex call made no progress for ')) {
+        throw new Error(error.message.replace('Codex call', 'Codex image generation'), {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    const completed = [...(turn.images ?? [])]
+      .reverse()
+      .find((item) => item.status === 'completed' && item.result.length > 0);
+    if (!completed) {
+      const failure = turn.images?.at(-1)?.failure;
+      if (failure?.type === 'usageLimitExceeded') {
+        const reset =
+          typeof failure.resetsAt === 'number'
+            ? `; resets at ${new Date(failure.resetsAt * 1_000).toISOString()}`
+            : '';
+        throw new Error(`Codex image generation usage limit exceeded${reset}`);
+      }
+      throw new Error('Codex completed without returning a generated image');
+    }
+    const decoded = decodeCodexImage(completed.result);
+    return {
+      ...decoded,
+      model: 'gpt-image-2',
+      revisedPrompt: completed.revisedPrompt,
+      requestHash: createHash('sha256').update(JSON.stringify(request)).digest('hex'),
+      ...(completed.savedPath ? { savedPath: completed.savedPath } : {}),
+    };
   }
 
   async interrupt(threadId: string, turnId: string): Promise<void> {
@@ -254,6 +487,32 @@ export class CodexAppServerAdapter {
     if (!this.peer) throw new Error('Codex app-server is not running');
     return this.peer;
   }
+}
+
+function decodeCodexImage(value: string): Pick<CodexGeneratedImageResult, 'bytes' | 'mimeType'> {
+  const dataUrl = /^data:(image\/(?:png|jpeg|webp));base64,(.*)$/s.exec(value);
+  const encoded = dataUrl?.[2] ?? value;
+  if (encoded.length === 0 || encoded.length > 64 * 1024 * 1024) {
+    throw new Error('Codex returned an invalid generated image size');
+  }
+  const bytes = Uint8Array.from(Buffer.from(encoded, 'base64'));
+  if (bytes.length === 0 || bytes.length > 48 * 1024 * 1024) {
+    throw new Error('Codex returned an invalid generated image payload');
+  }
+  const header = Buffer.from(bytes.subarray(0, 16));
+  const detected = header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    ? 'image/png'
+    : header.subarray(0, 3).equals(Buffer.from([255, 216, 255]))
+      ? 'image/jpeg'
+      : header.subarray(0, 4).toString('ascii') === 'RIFF' &&
+          header.subarray(8, 12).toString('ascii') === 'WEBP'
+        ? 'image/webp'
+        : undefined;
+  if (!detected) throw new Error('Codex returned an unsupported generated image format');
+  if (dataUrl?.[1] && dataUrl[1] !== detected) {
+    throw new Error('Codex generated image MIME type does not match its content');
+  }
+  return { bytes, mimeType: detected };
 }
 
 export class ClaudeCodeDetector {

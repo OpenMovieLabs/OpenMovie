@@ -7,6 +7,7 @@ import {
   briefSchema,
   characterSchema,
   parseYamlDocument,
+  propSchema,
   sceneSchema,
   screenplaySchema,
   shotSchema,
@@ -73,11 +74,25 @@ export class ProjectDoctor {
     }
 
     const characters = await this.readEntities('characters', characterSchema, issues, check);
+    const props = await this.readEntities('props', propSchema, issues, check, true);
     const scenes = await this.readEntities('scenes', sceneSchema, issues, check);
     const shots = await this.readEntities('shots', shotSchema, issues, check);
     const characterIds = new Set(characters.map((character) => character.id));
     const sceneIds = new Set(scenes.map((scene) => scene.id));
     const shotIds = new Set(shots.map((shot) => shot.id));
+    for (const prop of props) {
+      for (const characterId of prop.character_refs) {
+        check();
+        if (!characterIds.has(characterId)) {
+          report({
+            severity: 'error',
+            code: 'REFERENCE_MISSING',
+            message: `Prop references missing character ${characterId}`,
+            path: `props/${prop.id}.yaml`,
+          });
+        }
+      }
+    }
     await this.validateStructuredFile(this.manifest.entrypoints.brief, briefSchema, issues, check);
     await this.validateStructuredFile(
       this.manifest.entrypoints.story_bible,
@@ -323,11 +338,18 @@ export class ProjectDoctor {
     schema: { parse(value: unknown): T },
     issues: DoctorIssue[],
     check: () => void,
+    optional = false,
   ): Promise<T[]> {
     const values: T[] = [];
-    const names = (await readdir(join(this.root, directory))).filter((name) =>
-      name.endsWith('.yaml'),
-    );
+    let names: string[];
+    try {
+      names = (await readdir(join(this.root, directory))).filter((name) => name.endsWith('.yaml'));
+    } catch (error) {
+      if (optional && error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        return [];
+      }
+      throw error;
+    }
     for (const name of names) {
       check();
       try {

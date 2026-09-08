@@ -46,6 +46,7 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
     method: z.literal('project.create'),
     params: projectPathParamsSchema.extend({
       title: z.string().trim().min(1).max(200),
+      description: z.string().trim().max(20_000).optional(),
       locale: z.string().min(2).max(35).optional(),
     }),
   }),
@@ -132,7 +133,7 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
   z.object({
     id: commandIdSchema,
     method: z.literal('movie.entity_list'),
-    params: z.object({ kind: z.enum(['character', 'scene', 'shot']) }),
+    params: z.object({ kind: z.enum(['character', 'prop', 'scene', 'shot']) }),
   }),
   z.object({
     id: commandIdSchema,
@@ -173,7 +174,7 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
       entity: z
         .object({
           id: z.string().min(1),
-          type: z.enum(['character', 'scene', 'shot', 'timeline']),
+          type: z.enum(['character', 'prop', 'scene', 'shot', 'timeline']),
           revision: z.number().int().nonnegative(),
         })
         .passthrough(),
@@ -197,6 +198,15 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
       themes: z.array(z.string().max(200)).max(100),
       world: z.string().max(20_000),
       rules: z.array(z.string().max(500)).max(200),
+      visualLanguage: z
+        .object({
+          style: z.string().min(1).max(5_000),
+          color_palette: z.array(z.string().min(1).max(200)).min(1).max(20),
+          camera_language: z.string().min(1).max(5_000),
+          lighting_language: z.string().min(1).max(5_000),
+          texture: z.string().min(1).max(5_000),
+        })
+        .optional(),
       expectedRevisionId: z.string().nullable(),
       authorId: z.string().min(1),
     }),
@@ -324,6 +334,15 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
       plannerModel: z.string().min(1).default('fake-text-v1'),
       requiresApproval: z.boolean().default(false),
       targetShotId: z.string().min(1).optional(),
+      targetCharacterId: z.string().min(1).optional(),
+      targetSceneId: z.string().min(1).optional(),
+      targetPropId: z.string().min(1).optional(),
+      mediaBatchKind: z
+        .enum(['scene_lookdev', 'prop_lookdev', 'character_lookdev', 'storyboard', 'video'])
+        .optional(),
+      overwriteExisting: z.boolean().optional(),
+      userAuthorized: z.boolean().optional(),
+      mediaConcurrency: z.number().int().min(1).max(10).default(3),
       mediaKind: z.enum(['none', 'image', 'video']).default('none'),
       mediaProviderId: z.string().min(1).default('fake'),
       mediaModel: z.string().min(1),
@@ -385,6 +404,7 @@ export const coreCommandSchema = z.discriminatedUnion('method', [
       baseUrl: z.string().url(),
       apiKey: z.string().min(1),
       path: z.string().min(1).default('videos'),
+      adapter: z.enum(['generic', 'vgenv']).default('generic'),
     }),
   }),
   z.object({
@@ -538,6 +558,10 @@ export const storageReportSchema = z.object({
 export const takeRecordSchema = z.object({
   id: z.string(),
   shotId: z.string(),
+  target: z.object({
+    type: z.enum(['shot', 'character', 'prop', 'scene']),
+    id: z.string(),
+  }),
   artifactId: z.string(),
   artifact: z.object({
     id: z.string(),
@@ -551,6 +575,7 @@ export const takeRecordSchema = z.object({
   provider: z.record(z.string(), z.unknown()),
   generation: z.record(z.string(), z.unknown()),
   createdAt: z.string().datetime(),
+  selected: z.boolean(),
 });
 
 export const evaluationRecordSchema = z.object({
@@ -659,6 +684,7 @@ export const harnessHealthSchema = z.object({
   name: z.string(),
   available: z.boolean(),
   version: z.string().optional(),
+  executablePath: z.string().optional(),
   capabilities: z.array(z.string()),
   error: z.string().optional(),
 });

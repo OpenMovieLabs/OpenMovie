@@ -19,6 +19,7 @@ async function createCoreFixture(): Promise<string> {
       "    process.send({ id: message.id, ok: false, error: { code: 'PROJECT_NOT_OPEN', message: 'No project is open', retryable: false } });",
       '    return;',
       '  }',
+      "  if (message.method === 'revision.list') { setTimeout(() => process.send({ id: message.id, ok: true, result: [] }), 20); return; }",
       "  if (message.method === 'harness.list') process.send({ invalid: true });",
       '  process.send({ id: message.id, ok: true, result: { method: message.method, electronRunAsNode: process.env.ELECTRON_RUN_AS_NODE } });',
       '});',
@@ -76,6 +77,20 @@ describe('CoreClient', () => {
     client.stop();
   });
 
+  it('does not crash when a detached GUI output stream rejects diagnostics', async () => {
+    const client = new CoreClient(entry);
+    const diagnostics = vi.spyOn(process.stderr, 'write').mockImplementation(() => {
+      throw Object.assign(new Error('write EIO'), { code: 'EIO' });
+    });
+    await client.start();
+
+    await expect(client.request({ method: 'harness.list', params: {} })).resolves.toMatchObject({
+      method: 'harness.list',
+    });
+    diagnostics.mockRestore();
+    client.stop();
+  });
+
   it('times out unanswered requests and rejects pending work when Core exits', async () => {
     const client = new CoreClient(entry);
     await client.start();
@@ -86,6 +101,16 @@ describe('CoreClient', () => {
     await expect(client.request({ method: 'task.list', params: {} }, 1_000)).rejects.toThrow(
       /Core exited.*code=7/,
     );
+    client.stop();
+  });
+
+  it('allows long-running Core requests to disable the IPC deadline', async () => {
+    const client = new CoreClient(entry);
+    await client.start();
+
+    await expect(
+      client.request({ method: 'revision.list', params: { limit: 100 } }, 0),
+    ).resolves.toEqual([]);
     client.stop();
   });
 });

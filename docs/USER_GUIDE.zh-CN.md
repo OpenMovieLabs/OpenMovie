@@ -3,13 +3,13 @@
 ## 1. OpenMovie 是什么
 
 OpenMovie 把电影理解为一个可检查的工程：YAML Movie IR 是源文件，图片/视频/音频和成片是构建
-产物，Revision 是可回滚提交，Evaluation 是测试，AI 只能提出可审查的修改。桌面端支持 macOS
+产物，Revision 是可回滚提交，Evaluation 是测试，AI 通过结构化计划提交可追溯的修改。桌面端支持 macOS
 和 Windows；没有安装 Codex 或 Claude Code 时，也可以直接配置 API Provider。
 
 ## 2. 第一次使用
 
 1. 安装对应平台的签名版本并启动 OpenMovie。
-2. 点击“新建电影 / New movie”，输入片名并选择工程目录。
+2. 点击“新建电影 / New movie”，填写电影名称与描述，再选择工程目录。描述可包含故事创意、原作背景、主要角色、画面风格和预计时长；它会单独保存在工程中，作为后续背景设定和剧情生成的基础参考，不会被生成的剧情覆盖。
 3. 在中央对话框用一句话描述电影、角色或第一个场景；不需要先配置复杂工作流。
 4. 左侧会列出最近使用的全部电影工程；只有当前工程展开 Story、Character、Scene、Shot 和 Timeline，点击其他工程即可切换并展开。
 5. 普通消息会像 Codex 一样直接返回对话文本，不显示固定工作流。需要生成图片或视频时，展开“生成设置”并选择一次性任务类型；只有实际工具执行期间才显示进度。
@@ -51,12 +51,17 @@ API Key 由 Electron Main 使用系统加密保存，Renderer、Movie IR 和导�
 OpenMovie 会探测本机 Codex 与 Claude Code：
 
 - Codex 通过 App Server 和项目范围只读工具规划；
+- Codex 路径按“`OPENMOVIE_CODEX_PATH` 显式指定 → `CODEX_CLI_PATH` → 当前 `PATH` →
+  `CODEX_INSTALL_DIR`/官方默认安装目录 → ChatGPT 应用内置 CLI”解析；候选必须通过版本身份和
+  `app-server` 能力检查，设置页会显示最终采用的真实路径；
 - Claude Code 使用非交互 print mode、Plan 权限和 `Read/Glob/Grep` 白名单；
 - Direct Agent 使用已配置的 API Provider；
 - 三者都只能产生 `OPENMOVIE_PLAN_V1` Proposal，不能直接提交 Movie IR。
 
-在中央对话中审查 Proposal 的字段级动作。只有点击“应用到工程”才会原子提交；拒绝不会修改
-工程。工程头发生变化时，旧 Proposal 会失效，必须重新生成。
+一般创作修改经过独立 Creative Review 步骤检查和修复后，由 Core 自动应用为原子 Revision；
+背景、剧情、角色、道具与分段剧本等限定阶段直接校验并应用其范围内的计划。普通对话不修改
+Movie IR。远程数据审批与创作修改是两项独立控制；仍可检查字段级变更与版本历史。工程头发生
+变化时，过期 Proposal 不会覆盖新版本。制作阶段详见 [Production Workflow](./PRODUCTION_WORKFLOW.md)。
 
 ## 5. Take、分析、反馈和成片
 

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -31,13 +31,19 @@ import {
   screenplaySchema,
   storyBibleSchema,
   timelineSchema,
+  type Shot,
 } from '@openmovie/movie-ir';
 import { app, BrowserWindow, dialog, ipcMain, net, protocol, safeStorage, shell } from 'electron';
 import electronUpdater from 'electron-updater';
 
 import { CoreClient } from './core-client.js';
 import { resolvePackagedMediaSidecar } from './media-sidecar.js';
-import { ProjectSessionManager, type ProjectCoreClient } from './project-session-manager.js';
+import { writeProcessOutput } from './process-output.js';
+import {
+  ProjectSessionManager,
+  openWithStaleLockTakeover,
+  type ProjectCoreClient,
+} from './project-session-manager.js';
 import { probeProvider } from './provider-probe.js';
 import { EncryptedSecretStore } from './secret-store.js';
 import { DesktopUpdateManager } from './update-manager.js';
@@ -174,6 +180,16 @@ void app
         };
       },
     });
+    if (!secrets.listProviderProfiles().some((profile) => profile.id === 'vgenv')) {
+      secrets.setProviderProfile({
+        id: 'vgenv',
+        label: 'VGenV',
+        baseUrl: 'https://api.vgenv.com/v1/',
+        protocol: 'http_video_jobs',
+        model: 'minimax/h3',
+        secretId: 'provider.vgenv',
+      });
+    }
     const updates = new DesktopUpdateManager(autoUpdater, {
       enabled: app.isPackaged && (process.platform === 'darwin' || process.platform === 'win32'),
       currentVersion: app.getVersion(),
@@ -214,30 +230,64 @@ void app
         .parse(await serviceCore?.request({ method: 'harness.list', params: {} })),
     );
 
+    const openProjectSession = async (path: string) => {
+      const sessions = projectSessions;
+      if (!sessions) throw new Error('Project sessions are unavailable');
+      return openWithStaleLockTakeover(
+        (takeoverStaleLock) => sessions.open(path, takeoverStaleLock),
+        async () => {
+          const isChinese = app.getLocale().toLowerCase().startsWith('zh');
+          const confirmation = await dialog.showMessageBox({
+            type: 'warning',
+            title: isChinese ? '恢复电影工程' : 'Recover movie project',
+            message: isChinese
+              ? 'OpenMovie 上次可能没有正常关闭。是否接管已失效的工程锁？'
+              : 'OpenMovie may not have closed cleanly. Take over the stale project lock?',
+            detail: path,
+            buttons: isChinese ? ['取消', '接管并打开'] : ['Cancel', 'Take over and open'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          });
+          return confirmation.response === 1;
+        },
+      );
+    };
+
     if (updates.getState().status !== 'disabled' && !process.env.OPENMOVIE_SMOKE_TEST) {
       const firstCheck = setTimeout(() => void updates.check(), 15_000);
       const recurringCheck = setInterval(() => void updates.check(), 6 * 60 * 60_000);
       firstCheck.unref();
       recurringCheck.unref();
     }
-    ipcMain.handle('openmovie:project-create', async (_event, title: unknown) => {
-      if (typeof title !== 'string' || title.trim().length === 0)
-        throw new Error('Title is required');
-      const selection = await dialog.showSaveDialog({
-        title: 'Create OpenMovie Project',
-        defaultPath: title.trim().replaceAll(/[^a-zA-Z0-9\p{L}\p{N} _-]/gu, ''),
-        buttonLabel: 'Create project',
-        properties: ['createDirectory', 'showOverwriteConfirmation'],
-      });
-      if (selection.canceled || !selection.filePath) return null;
-      if (!projectSessions) throw new Error('Project sessions are unavailable');
-      const session = await projectSessions.create(selection.filePath, title.trim());
-      core = session.client as CoreClient;
-      const created = projectSummarySchema.parse(session.result);
-      activeProjectRoot = created.root;
-      secrets?.rememberProject(created.root, created.title);
-      return created;
-    });
+    ipcMain.handle(
+      'openmovie:project-create',
+      async (_event, title: unknown, description: unknown = '') => {
+        if (typeof title !== 'string' || title.trim().length === 0)
+          throw new Error('Title is required');
+        if (title.trim().length > 200) throw new Error('Title must not exceed 200 characters');
+        if (typeof description !== 'string' || description.trim().length > 20_000)
+          throw new Error('Description must be text of at most 20000 characters');
+        const selection = await dialog.showSaveDialog({
+          title: 'Create OpenMovie Project',
+          defaultPath: title.trim().replaceAll(/[^a-zA-Z0-9\p{L}\p{N} _-]/gu, ''),
+          buttonLabel: 'Create project',
+          properties: ['createDirectory', 'showOverwriteConfirmation'],
+        });
+        if (selection.canceled || !selection.filePath) return null;
+        if (!projectSessions) throw new Error('Project sessions are unavailable');
+        const session = await projectSessions.create(
+          selection.filePath,
+          title.trim(),
+          description.trim(),
+        );
+        core = session.client as CoreClient;
+        const created = projectSummarySchema.parse(session.result);
+        activeProjectRoot = created.root;
+        secrets?.rememberProject(created.root, created.title);
+        return created;
+      },
+    );
     ipcMain.handle('openmovie:project-open', async () => {
       const selection = await dialog.showOpenDialog({
         title: 'Open OpenMovie Project',
@@ -245,8 +295,7 @@ void app
       });
       const path = selection.filePaths[0];
       if (selection.canceled || !path) return null;
-      if (!projectSessions) throw new Error('Project sessions are unavailable');
-      const session = await projectSessions.open(path, false);
+      const session = await openProjectSession(path);
       core = session.client as CoreClient;
       const opened = projectSummarySchema.parse(session.result);
       activeProjectRoot = opened.root;
@@ -259,38 +308,9 @@ void app
       if (!secrets?.listRecentProjects().some((item) => item.path === path)) {
         throw new Error('Project is not in Recent Projects');
       }
-      const sessions = projectSessions;
-      if (!sessions) throw new Error('Project sessions are unavailable');
-      const openRecentProject = async (takeoverStaleLock: boolean) => {
-        const session = await sessions.open(path, takeoverStaleLock);
-        core = session.client as CoreClient;
-        return projectSummarySchema.parse(session.result);
-      };
-      let opened: ProjectSummary;
-      try {
-        opened = await openRecentProject(false);
-      } catch (error) {
-        const code =
-          typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
-        if (code !== 'PROJECT_LOCK_STALE') throw error;
-        const isChinese = app.getLocale().toLowerCase().startsWith('zh');
-        const confirmation = await dialog.showMessageBox({
-          type: 'warning',
-          title: isChinese ? '恢复电影工程' : 'Recover movie project',
-          message: isChinese
-            ? 'OpenMovie 上次可能没有正常关闭。是否接管已失效的工程锁？'
-            : 'OpenMovie may not have closed cleanly. Take over the stale project lock?',
-          detail: path,
-          buttons: isChinese ? ['取消', '接管并打开'] : ['Cancel', 'Take over and open'],
-          defaultId: 0,
-          cancelId: 0,
-          noLink: true,
-        });
-        if (confirmation.response !== 1) {
-          throw new Error('Project opening was cancelled', { cause: error });
-        }
-        opened = await openRecentProject(true);
-      }
+      const session = await openProjectSession(path);
+      core = session.client as CoreClient;
+      const opened: ProjectSummary = projectSummarySchema.parse(session.result);
       activeProjectRoot = opened.root;
       return opened;
     });
@@ -407,7 +427,7 @@ void app
         .parse(await core?.request({ method: 'revision.working_changes', params: {} })),
     );
     ipcMain.handle('openmovie:entity-list', async (_event, kind: unknown) => {
-      if (kind !== 'character' && kind !== 'scene' && kind !== 'shot') {
+      if (kind !== 'character' && kind !== 'prop' && kind !== 'scene' && kind !== 'shot') {
         throw new Error('Invalid entity kind');
       }
       return movieEntitySchema
@@ -547,6 +567,41 @@ void app
         .array()
         .parse(await core?.request({ method: 'timeline.render_list', params: {} })),
     );
+    ipcMain.handle('openmovie:timeline-render-export', async (_event, renderId: unknown) => {
+      if (typeof renderId !== 'string' || renderId.trim().length === 0) {
+        throw new Error('Timeline Render ID is required');
+      }
+      if (!activeProjectRoot) throw new Error('No project is open');
+      const renders = timelineRenderRecordSchema
+        .array()
+        .parse(await core?.request({ method: 'timeline.render_list', params: {} }));
+      const render = renders.find((item) => item.id === renderId);
+      if (!render) throw new Error(`Unknown Timeline Render: ${renderId}`);
+      const digest = /^om:\/\/object\/sha256\/([a-f0-9]{64})$/.exec(render.objectUri)?.[1];
+      if (!digest) throw new Error('Timeline Render has an invalid object URI');
+      const summary = projectSummarySchema.parse(
+        await core?.request({ method: 'project.get_summary', params: {} }),
+      );
+      const safeTitle = summary.title.trim().replaceAll(/[/\\?%*:|"<>]/g, '-') || 'OpenMovie';
+      const selection = await dialog.showSaveDialog({
+        title: 'Export Full Movie',
+        defaultPath: `${safeTitle}-full-movie.mp4`,
+        buttonLabel: 'Export MP4',
+        filters: [{ name: 'MP4 Video', extensions: ['mp4'] }],
+        properties: ['showOverwriteConfirmation'],
+      });
+      if (selection.canceled || !selection.filePath) return null;
+      const sourcePath = join(
+        activeProjectRoot,
+        '.openmovie',
+        'objects',
+        'sha256',
+        digest.slice(0, 2),
+        digest,
+      );
+      await copyFile(sourcePath, selection.filePath);
+      return selection.filePath;
+    });
     ipcMain.handle('openmovie:timeline-render', async () => {
       const summary = projectSummarySchema.parse(
         await core?.request({ method: 'project.get_summary', params: {} }),
@@ -561,7 +616,8 @@ void app
       void core
         ?.request({ method: 'task.run', params: { taskId: task.id } }, 60 * 60_000)
         .catch((error: unknown) => {
-          process.stderr.write(
+          writeProcessOutput(
+            'stderr',
             `[render] Background render failed: ${error instanceof Error ? error.message : String(error)}\n`,
           );
         });
@@ -577,7 +633,14 @@ void app
         targetShotId: unknown,
         mediaKind: unknown,
         mediaProviderId: unknown,
+        mediaBatchKind: unknown,
         feedbackId: unknown,
+        targetCharacterId: unknown,
+        overwriteExisting: unknown,
+        targetSceneId: unknown,
+        userAuthorized: unknown,
+        mediaConcurrency: unknown,
+        targetPropId: unknown,
       ) => {
         if (typeof goal !== 'string' || goal.trim().length === 0)
           throw new Error('Task goal is required');
@@ -585,7 +648,7 @@ void app
         let model = 'fake-text-v1';
         if (plannerProviderId === 'harness:codex') {
           providerId = 'harness:codex';
-          model = 'codex-local';
+          model = 'gpt-5.6-luna';
         } else if (plannerProviderId === 'harness:claude_code') {
           providerId = 'harness:claude_code';
           model = 'claude-code-local';
@@ -626,7 +689,10 @@ void app
           mediaKind === 'video' ? 'video' : mediaKind === 'image' ? 'image' : 'none';
         let selectedMediaProviderId = 'fake';
         let selectedMediaModel = selectedMediaKind === 'video' ? 'fake-video-v1' : 'fake-image-v1';
-        if (
+        if (selectedMediaKind === 'image' && mediaProviderId === 'harness:codex') {
+          selectedMediaProviderId = 'harness:codex';
+          selectedMediaModel = 'gpt-image-2';
+        } else if (
           selectedMediaKind !== 'none' &&
           typeof mediaProviderId === 'string' &&
           mediaProviderId !== 'fake'
@@ -643,7 +709,13 @@ void app
             }
             await core?.request({
               method: 'provider.configure_http_video',
-              params: { id: profile.id, baseUrl: profile.baseUrl, apiKey, path: 'videos' },
+              params: {
+                id: profile.id,
+                baseUrl: profile.baseUrl,
+                apiKey,
+                path: 'videos',
+                adapter: profile.id === 'vgenv' ? 'vgenv' : 'generic',
+              },
             });
           } else {
             if (profile.protocol !== 'openai_images') {
@@ -675,15 +747,34 @@ void app
               mediaKind: selectedMediaKind,
               mediaProviderId: selectedMediaProviderId,
               mediaModel: selectedMediaModel,
+              ...(mediaBatchKind === 'scene_lookdev' ||
+              mediaBatchKind === 'prop_lookdev' ||
+              mediaBatchKind === 'character_lookdev' ||
+              mediaBatchKind === 'storyboard' ||
+              mediaBatchKind === 'video'
+                ? { mediaBatchKind }
+                : {}),
               ...(typeof targetShotId === 'string' && targetShotId ? { targetShotId } : {}),
+              ...(typeof targetCharacterId === 'string' && targetCharacterId
+                ? { targetCharacterId }
+                : {}),
+              ...(typeof targetSceneId === 'string' && targetSceneId ? { targetSceneId } : {}),
+              ...(typeof targetPropId === 'string' && targetPropId ? { targetPropId } : {}),
+              overwriteExisting: overwriteExisting === true,
+              userAuthorized: userAuthorized === true,
+              mediaConcurrency:
+                typeof mediaConcurrency === 'number' && Number.isFinite(mediaConcurrency)
+                  ? Math.max(1, Math.min(10, Math.floor(mediaConcurrency)))
+                  : 3,
               ...(typeof feedbackId === 'string' && feedbackId ? { feedbackId } : {}),
             },
           }),
         );
         void core
-          ?.request({ method: 'task.run', params: { taskId: created.id } }, 15 * 60_000)
+          ?.request({ method: 'task.run', params: { taskId: created.id } }, 0)
           .catch((error: unknown) => {
-            process.stderr.write(
+            writeProcessOutput(
+              'stderr',
               `[task] Background task failed: ${error instanceof Error ? error.message : String(error)}\n`,
             );
           });
@@ -717,12 +808,17 @@ void app
           authorId: 'user_local',
         },
       });
-      if (typeof selected !== 'object' || selected === null || !('shot' in selected)) {
+      if (typeof selected !== 'object' || selected === null || !('take' in selected)) {
         throw new Error('Core returned an invalid Take selection');
       }
       return {
-        shot: movieEntitySchema.parse(selected.shot),
-        revisionId: String('revisionId' in selected ? selected.revisionId : ''),
+        take: takeRecordSchema.parse(selected.take),
+        ...('shot' in selected && selected.shot
+          ? { shot: movieEntitySchema.parse(selected.shot) as Shot }
+          : {}),
+        ...('revisionId' in selected && typeof selected.revisionId === 'string'
+          ? { revisionId: selected.revisionId }
+          : {}),
         project: projectSummarySchema.parse(
           await core?.request({ method: 'project.get_summary', params: {} }),
         ),
@@ -853,7 +949,8 @@ void app
         void core
           ?.request({ method: 'task.run', params: { taskId: task.id } }, 15 * 60_000)
           .catch((error: unknown) => {
-            process.stderr.write(
+            writeProcessOutput(
+              'stderr',
               `[analysis] Background analysis failed: ${error instanceof Error ? error.message : String(error)}\n`,
             );
           });
@@ -887,6 +984,20 @@ void app
     ipcMain.handle('openmovie:task-list', async () =>
       taskSchema.array().parse(await core?.request({ method: 'task.list', params: {} })),
     );
+    ipcMain.handle('openmovie:task-retry', async (_event, taskId: unknown) => {
+      if (typeof taskId !== 'string') throw new Error('Task ID is required');
+      void core?.request({ method: 'task.run', params: { taskId } }, 0).catch((error: unknown) => {
+        writeProcessOutput(
+          'stderr',
+          `[task] Background retry failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      });
+      return taskSchema.parse(
+        ((await core?.request({ method: 'task.list', params: {} })) as unknown[]).find(
+          (item) => typeof item === 'object' && item !== null && 'id' in item && item.id === taskId,
+        ),
+      );
+    });
     ipcMain.handle('openmovie:task-cancel', async (_event, taskId: unknown) => {
       if (typeof taskId !== 'string') throw new Error('Task ID is required');
       return taskSchema.parse(await core?.request({ method: 'task.cancel', params: { taskId } }));
@@ -894,9 +1005,10 @@ void app
     ipcMain.handle('openmovie:task-approve', async (_event, taskId: unknown) => {
       if (typeof taskId !== 'string') throw new Error('Task ID is required');
       void core
-        ?.request({ method: 'task.approve', params: { taskId } }, 15 * 60_000)
+        ?.request({ method: 'task.approve', params: { taskId } }, 0)
         .catch((error: unknown) => {
-          process.stderr.write(
+          writeProcessOutput(
+            'stderr',
             `[task] Background approved task failed: ${error instanceof Error ? error.message : String(error)}\n`,
           );
         });
@@ -1108,6 +1220,7 @@ void app
               mediaKind: 'image',
               mediaProviderId: 'fake',
               mediaModel: 'fake-image-v1',
+              mediaConcurrency: 3,
               targetShotId: shotCommit.entity.id,
             },
           }),
@@ -1182,13 +1295,13 @@ void app
     createWindow();
     if (process.env.OPENMOVIE_SMOKE_TEST === '1') {
       const timeout = setTimeout(() => {
-        process.stderr.write('[desktop] Smoke test failed: renderer bridge timed out\n');
+        writeProcessOutput('stderr', '[desktop] Smoke test failed: renderer bridge timed out\n');
         process.exitCode = 1;
         app.quit();
       }, 10_000);
       ipcMain.once('openmovie:renderer-ready', () => {
         clearTimeout(timeout);
-        process.stdout.write('[desktop] Smoke test passed\n');
+        writeProcessOutput('stdout', '[desktop] Smoke test passed\n');
         app.quit();
       });
     }
@@ -1198,7 +1311,8 @@ void app
     });
   })
   .catch((error: unknown) => {
-    process.stderr.write(
+    writeProcessOutput(
+      'stderr',
       `[desktop] Startup failed: ${error instanceof Error ? error.stack : String(error)}\n`,
     );
     app.quit();

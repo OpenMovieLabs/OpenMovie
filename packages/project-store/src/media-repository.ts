@@ -16,12 +16,14 @@ export type ArtifactRecord = {
 export type TakeRecord = {
   id: string;
   shotId: string;
+  target: { type: 'shot' | 'character' | 'prop' | 'scene'; id: string };
   artifactId: string;
   artifact: ArtifactRecord;
   runId?: string;
   provider: Record<string, unknown>;
   generation: Record<string, unknown>;
   createdAt: string;
+  selected: boolean;
 };
 
 export type EvaluationRecord = {
@@ -66,6 +68,7 @@ export class MediaRepository {
 
   async createTake(input: {
     shotId: string;
+    target?: { type: 'shot' | 'character' | 'prop' | 'scene'; id: string };
     object: StoredObject;
     runId?: string;
     provider: Record<string, unknown>;
@@ -73,6 +76,9 @@ export class MediaRepository {
     metadata?: Record<string, unknown>;
   }): Promise<TakeRecord> {
     await this.movies.read('shot', input.shotId);
+    const target = input.target ?? { type: 'shot' as const, id: input.shotId };
+    const targetEntity = await this.movies.read(target.type, target.id);
+    if (targetEntity.type !== target.type) throw new Error(`Invalid Take target: ${target.id}`);
     const now = new Date().toISOString();
     const artifact: ArtifactRecord = {
       id: createId('artifact'),
@@ -85,12 +91,14 @@ export class MediaRepository {
     const take: TakeRecord = {
       id: createId('take'),
       shotId: input.shotId,
+      target,
       artifactId: artifact.id,
       artifact,
       ...(input.runId ? { runId: input.runId } : {}),
       provider: input.provider,
       generation: input.generation,
       createdAt: now,
+      selected: true,
     };
     this.database.transaction(() => {
       this.database
@@ -108,18 +116,23 @@ export class MediaRepository {
         );
       this.database
         .prepare(
-          `INSERT INTO takes(id, shot_id, artifact_id, run_id, provider_json, generation_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO takes(
+             id, shot_id, target_type, target_id, artifact_id, run_id,
+             provider_json, generation_json, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           take.id,
           take.shotId,
+          take.target.type,
+          take.target.id,
           take.artifactId,
           take.runId ?? null,
           JSON.stringify(take.provider),
           JSON.stringify(take.generation),
           now,
         );
+      this.selectTakeRecord(take, now);
     })();
     return take;
   }
@@ -129,17 +142,26 @@ export class MediaRepository {
       this.database
         .prepare(
           `SELECT
-             takes.id, takes.shot_id, takes.artifact_id, takes.run_id,
+             takes.id, takes.shot_id, takes.target_type, takes.target_id,
+             takes.artifact_id, takes.run_id,
              takes.provider_json, takes.generation_json, takes.created_at,
              artifacts.object_uri, artifacts.mime_type, artifacts.byte_size,
-             artifacts.metadata_json, artifacts.created_at AS artifact_created_at
+             artifacts.metadata_json, artifacts.created_at AS artifact_created_at,
+             CASE WHEN take_selections.take_id = takes.id THEN 1 ELSE 0 END AS selected
            FROM takes
            INNER JOIN artifacts ON artifacts.id = takes.artifact_id
+           LEFT JOIN take_selections
+             ON take_selections.target_type = takes.target_type
+            AND take_selections.target_id = takes.target_id
+            AND take_selections.media_kind =
+                CASE WHEN artifacts.mime_type LIKE 'video/%' THEN 'video' ELSE 'image' END
            WHERE takes.shot_id = ? ORDER BY takes.created_at DESC`,
         )
         .all(shotId) as Array<{
         id: string;
         shot_id: string;
+        target_type: 'shot' | 'character' | 'prop' | 'scene';
+        target_id: string | null;
         artifact_id: string;
         run_id: string | null;
         provider_json: string;
@@ -150,10 +172,12 @@ export class MediaRepository {
         byte_size: number;
         metadata_json: string;
         artifact_created_at: string;
+        selected: 0 | 1;
       }>
     ).map((row) => ({
       id: row.id,
       shotId: row.shot_id,
+      target: { type: row.target_type, id: row.target_id ?? row.shot_id },
       artifactId: row.artifact_id,
       artifact: {
         id: row.artifact_id,
@@ -167,6 +191,7 @@ export class MediaRepository {
       provider: JSON.parse(row.provider_json) as Record<string, unknown>,
       generation: JSON.parse(row.generation_json) as Record<string, unknown>,
       createdAt: row.created_at,
+      selected: row.selected === 1,
     }));
   }
 
@@ -183,7 +208,12 @@ export class MediaRepository {
     takeId: string;
     expectedRevisionId: string | null;
     authorId: string;
-  }): Promise<{ shot: Shot; revisionId: string }> {
+  }): Promise<{ take: TakeRecord; shot?: Shot; revisionId?: string }> {
+    const take = this.getTake(input.takeId);
+    this.selectTakeRecord(take, new Date().toISOString());
+    if (take.target.type !== 'shot' || take.target.id !== take.shotId) {
+      return { take: { ...take, selected: true } };
+    }
     const row = this.database
       .prepare('SELECT shot_id FROM takes WHERE id = ?')
       .get(input.takeId) as { shot_id: string } | undefined;
@@ -197,7 +227,37 @@ export class MediaRepository {
       authorId: input.authorId,
       message: `Select take ${input.takeId}`,
     });
-    return { shot: committed.entity, revisionId: committed.revision.id };
+    return {
+      take: { ...take, selected: true },
+      shot: committed.entity,
+      revisionId: committed.revision.id,
+    };
+  }
+
+  selectedTakeIds(
+    targetType: TakeRecord['target']['type'],
+    mediaKind: 'image' | 'video',
+  ): Record<string, string> {
+    const rows = this.database
+      .prepare(
+        `SELECT target_id, take_id FROM take_selections
+         WHERE target_type = ? AND media_kind = ?`,
+      )
+      .all(targetType, mediaKind) as Array<{ target_id: string; take_id: string }>;
+    return Object.fromEntries(rows.map((row) => [row.target_id, row.take_id]));
+  }
+
+  private selectTakeRecord(take: TakeRecord, selectedAt: string): void {
+    const mediaKind = take.artifact.mimeType.startsWith('video/') ? 'video' : 'image';
+    this.database
+      .prepare(
+        `INSERT INTO take_selections(target_type, target_id, media_kind, take_id, selected_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(target_type, target_id, media_kind) DO UPDATE SET
+           take_id = excluded.take_id,
+           selected_at = excluded.selected_at`,
+      )
+      .run(take.target.type, take.target.id, mediaKind, take.id, selectedAt);
   }
 
   recordEvaluation(input: Omit<EvaluationRecord, 'id' | 'createdAt'>): EvaluationRecord {

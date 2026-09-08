@@ -37,7 +37,7 @@ export type OpenMovieDesktopApi = {
   checkForUpdates: () => Promise<DesktopUpdateState>;
   installUpdate: () => Promise<boolean>;
   reportReady: () => void;
-  createProject: (title: string) => Promise<ProjectSummary | null>;
+  createProject: (title: string, description?: string) => Promise<ProjectSummary | null>;
   openProject: () => Promise<ProjectSummary | null>;
   openRecentProject: (path: string) => Promise<ProjectSummary>;
   listRecentProjects: () => Promise<RecentProject[]>;
@@ -54,7 +54,7 @@ export type OpenMovieDesktopApi = {
   restoreRevision: (revisionId: string) => Promise<ProjectSummary>;
   getRevisionDiff: (revisionId: string) => Promise<RevisionDiff>;
   getWorkingChanges: () => Promise<FileDiff[]>;
-  listEntities: (kind: 'character' | 'scene' | 'shot') => Promise<MovieEntity[]>;
+  listEntities: (kind: 'character' | 'prop' | 'scene' | 'shot') => Promise<MovieEntity[]>;
   createCharacter: (name: string, appearance?: string) => Promise<EntityCommitResult<Character>>;
   createScene: (title: string, storyGoal?: string) => Promise<EntityCommitResult<Scene>>;
   createShot: (
@@ -69,6 +69,7 @@ export type OpenMovieDesktopApi = {
   assembleTimeline: () => Promise<TimelineUpdateResult>;
   renderTimeline: () => Promise<Task>;
   listTimelineRenders: () => Promise<TimelineRenderRecord[]>;
+  exportTimelineRender: (renderId: string) => Promise<string | null>;
   listTakes: (shotId: string) => Promise<TakeRecord[]>;
   selectTake: (takeId: string) => Promise<TakeSelectionResult>;
   listEvaluations: (takeId: string) => Promise<EvaluationRecord[]>;
@@ -95,9 +96,18 @@ export type OpenMovieDesktopApi = {
     targetShotId?: string,
     mediaKind?: 'none' | 'image' | 'video',
     mediaProviderId?: string,
+    mediaBatchKind?:
+      'scene_lookdev' | 'prop_lookdev' | 'character_lookdev' | 'storyboard' | 'video',
     feedbackId?: string,
+    targetCharacterId?: string,
+    overwriteExisting?: boolean,
+    targetSceneId?: string,
+    userAuthorized?: boolean,
+    mediaConcurrency?: number,
+    targetPropId?: string,
   ) => Promise<TaskRunResult>;
   listTasks: () => Promise<Task[]>;
+  retryTask: (taskId: string) => Promise<Task>;
   cancelTask: (taskId: string) => Promise<Task>;
   approveTask: (taskId: string) => Promise<TaskRunResult>;
   listTaskEvents: (taskId: string, afterSequence?: number) => Promise<TaskEvent[]>;
@@ -123,8 +133,9 @@ export type EntityCommitResult<T extends MovieEntity> = {
 };
 
 export type TakeSelectionResult = {
-  shot: Shot;
-  revisionId: string;
+  take: TakeRecord;
+  shot?: Shot;
+  revisionId?: string;
   project: ProjectSummary;
   revisions: RevisionRecord[];
 };
@@ -200,8 +211,12 @@ const api: OpenMovieDesktopApi = {
     ipcRenderer.invoke('openmovie:update-check') as Promise<DesktopUpdateState>,
   installUpdate: () => ipcRenderer.invoke('openmovie:update-install') as Promise<boolean>,
   reportReady: () => ipcRenderer.send('openmovie:renderer-ready'),
-  createProject: (title) =>
-    ipcRenderer.invoke('openmovie:project-create', title) as Promise<ProjectSummary | null>,
+  createProject: (title, description) =>
+    ipcRenderer.invoke(
+      'openmovie:project-create',
+      title,
+      description,
+    ) as Promise<ProjectSummary | null>,
   openProject: () => ipcRenderer.invoke('openmovie:project-open') as Promise<ProjectSummary | null>,
   openRecentProject: (path) =>
     ipcRenderer.invoke('openmovie:project-open-recent', path) as Promise<ProjectSummary>,
@@ -252,6 +267,8 @@ const api: OpenMovieDesktopApi = {
   renderTimeline: () => ipcRenderer.invoke('openmovie:timeline-render') as Promise<Task>,
   listTimelineRenders: () =>
     ipcRenderer.invoke('openmovie:timeline-render-list') as Promise<TimelineRenderRecord[]>,
+  exportTimelineRender: (renderId) =>
+    ipcRenderer.invoke('openmovie:timeline-render-export', renderId) as Promise<string | null>,
   listTakes: (shotId) => ipcRenderer.invoke('openmovie:take-list', shotId) as Promise<TakeRecord[]>,
   selectTake: (takeId) =>
     ipcRenderer.invoke('openmovie:take-select', takeId) as Promise<TakeSelectionResult>,
@@ -286,7 +303,14 @@ const api: OpenMovieDesktopApi = {
     targetShotId,
     mediaKind,
     mediaProviderId,
+    mediaBatchKind,
     feedbackId,
+    targetCharacterId,
+    overwriteExisting,
+    targetSceneId,
+    userAuthorized,
+    mediaConcurrency,
+    targetPropId,
   ) =>
     ipcRenderer.invoke(
       'openmovie:task-run',
@@ -296,9 +320,17 @@ const api: OpenMovieDesktopApi = {
       targetShotId,
       mediaKind,
       mediaProviderId,
+      mediaBatchKind,
       feedbackId,
+      targetCharacterId,
+      overwriteExisting,
+      targetSceneId,
+      userAuthorized,
+      mediaConcurrency,
+      targetPropId,
     ) as Promise<TaskRunResult>,
   listTasks: () => ipcRenderer.invoke('openmovie:task-list') as Promise<Task[]>,
+  retryTask: (taskId) => ipcRenderer.invoke('openmovie:task-retry', taskId) as Promise<Task>,
   cancelTask: (taskId) => ipcRenderer.invoke('openmovie:task-cancel', taskId) as Promise<Task>,
   approveTask: (taskId) =>
     ipcRenderer.invoke('openmovie:task-approve', taskId) as Promise<TaskRunResult>,

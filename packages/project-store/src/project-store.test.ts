@@ -13,14 +13,33 @@ describe('ProjectStore', () => {
   it('creates, reopens, and locks a portable project', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'openmovie-project-'));
     const root = join(parent, 'movie');
-    const first = await ProjectStore.create(root, { title: 'Test Movie', locale: 'zh-CN' });
+    const first = await ProjectStore.create(root, {
+      title: 'Test Movie',
+      locale: 'zh-CN',
+      description: '  原神蒙德的冒险短片，温暖的二次元画风。  ',
+    });
     expect((await first.readManifest()).project.title).toBe('Test Movie');
+    expect((await first.movies.getStory()).brief.description).toBe(
+      '原神蒙德的冒险短片，温暖的二次元画风。',
+    );
+    await first.movies.updateStory({
+      premise: 'A generated plot',
+      themes: [],
+      world: '',
+      rules: [],
+      expectedRevisionId: first.revisions.currentRevisionId(),
+      authorId: 'user_local',
+    });
 
     await expect(ProjectStore.open(root)).rejects.toBeInstanceOf(ProjectStoreError);
     await first.close();
 
     const reopened = await ProjectStore.open(root);
-    expect(reopened.revisions.list()).toHaveLength(1);
+    expect(reopened.revisions.list()).toHaveLength(2);
+    expect((await reopened.movies.getStory()).brief).toMatchObject({
+      description: '原神蒙德的冒险短片，温暖的二次元画风。',
+      premise: 'A generated plot',
+    });
     await reopened.close();
 
     const database = openProjectDatabase(join(root, '.openmovie', 'state.sqlite'), true);
@@ -228,9 +247,15 @@ describe('ProjectStore', () => {
   it('tracks generated Takes, evaluations, and selection as a Movie Revision', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'openmovie-takes-'));
     const project = await ProjectStore.create(join(parent, 'movie'), { title: 'Takes' });
+    const character = await project.movies.createCharacter({
+      name: 'Mara',
+      appearance: 'Yellow coat',
+      expectedRevisionId: project.revisions.currentRevisionId(),
+      authorId: 'user_local',
+    });
     const scene = await project.movies.createScene({
       title: 'Opening',
-      expectedRevisionId: project.revisions.currentRevisionId(),
+      expectedRevisionId: character.revision.id,
       authorId: 'user_local',
     });
     const shot = await project.movies.createShot({
@@ -250,6 +275,39 @@ describe('ProjectStore', () => {
       provider: { providerId: 'fake', model: 'fake-image-v1' },
       generation: { requestHash: 'request_hash' },
     });
+    const videoObject = await project.objects.importBytes(
+      Buffer.from('AAAAHGZ0eXBtcDQyAAAAAG1wNDJpc29t', 'base64'),
+      'take.mp4',
+    );
+    const videoTake = await project.media.createTake({
+      shotId: shot.entity.id,
+      object: videoObject,
+      runId: 'task_video',
+      provider: { providerId: 'fake', model: 'fake-video-v1' },
+      generation: { requestHash: 'video_request_hash' },
+    });
+    expect(project.media.selectedTakeIds('shot', 'image')).toEqual({
+      [shot.entity.id]: take.id,
+    });
+    expect(project.media.selectedTakeIds('shot', 'video')).toEqual({
+      [shot.entity.id]: videoTake.id,
+    });
+    const lookdevTake = await project.media.createTake({
+      shotId: shot.entity.id,
+      target: { type: 'character', id: character.entity.id },
+      object,
+      runId: 'task_lookdev',
+      provider: { providerId: 'fake', model: 'fake-image-v1' },
+      generation: { requestHash: 'lookdev_request_hash' },
+    });
+    const newerLookdevTake = await project.media.createTake({
+      shotId: shot.entity.id,
+      target: { type: 'character', id: character.entity.id },
+      object,
+      runId: 'task_lookdev_retry',
+      provider: { providerId: 'fake', model: 'fake-image-v1' },
+      generation: { requestHash: 'lookdev_retry_request_hash' },
+    });
     project.media.recordEvaluation({
       takeId: take.id,
       evaluator: 'test.rules',
@@ -259,10 +317,24 @@ describe('ProjectStore', () => {
       provenance: { deterministic: true },
     });
 
-    expect(project.media.listTakes(shot.entity.id)[0]).toMatchObject({
-      id: take.id,
+    const lookdevHistory = project.media
+      .listTakes(shot.entity.id)
+      .filter((item) => item.target.type === 'character');
+    expect(lookdevHistory.find((item) => item.id === lookdevTake.id)).toMatchObject({
+      id: lookdevTake.id,
+      target: { type: 'character', id: character.entity.id },
       artifact: { mimeType: 'image/png', objectUri: object.uri },
+      selected: false,
     });
+    expect(lookdevHistory.find((item) => item.id === newerLookdevTake.id)?.selected).toBe(true);
+    await project.media.selectTake({
+      takeId: lookdevTake.id,
+      expectedRevisionId: shot.revision.id,
+      authorId: 'user_local',
+    });
+    expect(
+      project.media.listTakes(shot.entity.id).find((item) => item.id === lookdevTake.id)?.selected,
+    ).toBe(true);
     expect(project.media.listEvaluations(take.id)[0]).toMatchObject({
       status: 'passed',
       score: 1,
@@ -299,6 +371,9 @@ describe('ProjectStore', () => {
       expectedRevisionId: shot.revision.id,
       authorId: 'user_local',
     });
+    if (!selected.shot || !selected.revisionId) {
+      throw new Error('Selecting a shot Take must commit a shot revision');
+    }
     expect(selected.shot.selected_take).toBe(take.id);
     expect(selected.revisionId).toBe(project.revisions.currentRevisionId());
     const story = await project.movies.getStory();
@@ -456,6 +531,44 @@ describe('ProjectStore', () => {
             world: 'A flooded city survives behind projected skies.',
             themes: ['identity'],
             rules: ['Projectors cannot reproduce lightning.'],
+            locations: [
+              {
+                id: 'loc_false_harbor',
+                name: 'False Harbor',
+                description: 'A flooded harbor below the projected sky.',
+                spatial_layout: '',
+                architecture: '',
+                atmosphere: '',
+                lighting: '',
+                continuity_rules: [],
+                reference_assets: [],
+              },
+            ],
+            visual_language: {
+              style: 'Layered cut-paper animation',
+              color_palette: ['storm blue', 'signal yellow'],
+              camera_language: 'Locked tableaux and restrained axial pushes',
+              lighting_language: 'Flat rain ambience with graphic lightning accents',
+              texture: 'Visible paper fibers and painted edges',
+            },
+            main_plot: 'Mara follows flaws in the false sky to the city projector.',
+            setup: 'Mara works the night harbor under an artificial sky.',
+            inciting_incident: 'Lightning reveals a painted seam.',
+            midpoint: 'The compass points toward the projector, not north.',
+            climax: 'Mara shuts down the false sky during the storm.',
+            resolution: 'The city sees real stars for the first time.',
+            segments: [
+              {
+                id: 'seg_false_lightning',
+                title: 'False lightning',
+                summary: 'Mara discovers and follows the flaw in the projected sky.',
+                scene_refs: [],
+                setup_payoffs: ['The compass points toward the projector.'],
+                climax: 'Mara shuts down the false sky.',
+                state_changes: ['The city learns the truth.'],
+              },
+            ],
+            continuity_constraints: ['The silver compass remains in Mara’s left hand.'],
           },
           {
             type: 'character.create',
@@ -466,6 +579,32 @@ describe('ProjectStore', () => {
             age_range: '30s',
             appearance: 'Weathered yellow coat',
             distinguishing_features: ['Silver compass'],
+            background: 'A harbor courier raised by projection engineers.',
+            entrance: 'First seen crossing the flooded dock alone.',
+            arc: 'From obedient courier to truth teller.',
+            body: 'Compact athletic build',
+            face: 'Angular face with a scar through the right eyebrow',
+            hair: 'Short black rain-soaked hair',
+            wardrobe: ['Weathered yellow oilskin coat', 'Charcoal knit layers'],
+            headwear: ['Dark wool watch cap'],
+            accessories: ['Silver compass', 'Canvas courier satchel'],
+            voice_description: 'Low, restrained contralto with clipped delivery',
+            voice_language: 'English',
+          },
+          {
+            type: 'prop.create',
+            key: '@silver_compass',
+            name: 'Silver compass',
+            story_role: 'Points toward the hidden projector instead of north.',
+            appearance: 'Palm-sized tarnished silver compass with a cracked blue enamel lid.',
+            materials: ['tarnished silver', 'blue enamel', 'glass'],
+            color_palette: ['cold silver', 'weathered blue'],
+            scale: 'Fits in Mara’s left palm',
+            moving_parts: ['hinged lid', 'needle'],
+            markings: ['crack across the enamel lid'],
+            continuity_rules: ['Remains in Mara’s left hand after discovery.'],
+            character_refs: ['@courier'],
+            final_prompt: 'Hero prop design sheet for Mara’s silver compass.',
           },
           {
             type: 'scene.create',
@@ -473,6 +612,13 @@ describe('ProjectStore', () => {
             title: 'False Lightning',
             story_goal: 'Reveal the first flaw in the city illusion',
             location_description: 'A night harbor beneath an artificial sky',
+            point_of_view: 'Mara subjective',
+            spatial_layout: 'Long pier east-west; projector tower beyond the northern seawall.',
+            atmosphere: 'Cold rain, salt mist, intermittent false lightning',
+            story_beats: ['Routine crossing', 'Impossible lightning', 'Compass reaction'],
+            emotional_from: 'weary',
+            emotional_to: 'suspicious',
+            state_changes: ['Mara begins doubting the projected sky.'],
             character_refs: ['@courier'],
           },
           {
@@ -482,14 +628,47 @@ describe('ProjectStore', () => {
             character_refs: ['@courier'],
             framing: 'wide',
             movement: 'slow push in',
+            point_of_view: 'Mara subjective',
+            lens: '35mm anamorphic',
+            camera_angle: 'low eye-level',
             visual_description: 'Mara stands as lightning tears the painted sky.',
             action: 'She opens the compass.',
+            camera_beats: [
+              {
+                start_seconds: 0,
+                end_seconds: 4,
+                character_refs: ['@courier'],
+                setting: 'Night harbor',
+                blocking: 'Mara alone at the pier',
+                action: 'Mara opens the compass',
+                camera: 'Slow push in',
+                lighting: 'Blue lightning',
+                sound: 'Distant thunder',
+                start_frame: 'Mara holds the closed compass',
+                end_frame: 'Mara studies the open compass',
+              },
+            ],
             lighting: 'Cold blue lightning',
             composition: 'Mara isolated in the lower third',
             audio_description: 'Distant thunder and rigging',
             performance_emotion: 'suspicious',
+            emotion_start: 'weary',
+            emotion_end: 'alarmed certainty',
+            story_process: 'False lightning reveals the first physical flaw in the city illusion.',
+            final_prompt:
+              'Cinematic rainy night harbor, Mara in a yellow oilskin coat, slow anamorphic push-in as false lightning tears the painted sky.',
+            continuity_notes: ['Compass in left hand', 'Yellow coat soaked by rain'],
             dialogue_speaker_ref: '@courier',
             dialogue_text: 'That flash was wrong.',
+            dialogue_lines: [
+              {
+                speaker_ref: '@courier',
+                text: 'That flash was wrong.',
+                start_seconds: 1,
+                end_seconds: 2.5,
+                voice_description: 'Low restrained contralto',
+              },
+            ],
           },
         ],
       },
@@ -498,28 +677,85 @@ describe('ProjectStore', () => {
     await project.proposals.accept(proposal.id, baseRevisionId);
     const story = await project.movies.getStory();
     const characters = await project.movies.list('character');
+    const props = await project.movies.list('prop');
     const scenes = await project.movies.list('scene');
     const shots = await project.movies.list('shot');
+    expect(shots[0]).toMatchObject({
+      camera_beats: [
+        {
+          start_seconds: 0,
+          end_seconds: 4,
+          character_refs: [characters[0]?.id],
+          action: 'Mara opens the compass',
+        },
+      ],
+    });
     expect(story.brief).toMatchObject({
       premise: 'A courier discovers a city-sized deception.',
       genres: ['mystery'],
       audience: 'Adults',
       tone: ['tense'],
     });
+    expect(props).toHaveLength(1);
+    expect(props[0]).toMatchObject({
+      type: 'prop',
+      name: 'Silver compass',
+      character_refs: [characters[0]?.id],
+    });
     expect(story.bible).toMatchObject({
       world: 'A flooded city survives behind projected skies.',
       themes: ['identity'],
+      locations: [{ id: 'loc_false_harbor', name: 'False Harbor' }],
+      visual_language: { style: 'Layered cut-paper animation' },
     });
-    expect(characters[0]).toMatchObject({ name: 'Mara', role: 'Protagonist' });
+    expect(story.screenplay).toMatchObject({
+      main_plot: 'Mara follows flaws in the false sky to the city projector.',
+      segments: [{ id: 'seg_false_lightning', title: 'False lightning' }],
+      dramatic_structure: {
+        setup: 'Mara works the night harbor under an artificial sky.',
+        climax: 'Mara shuts down the false sky during the storm.',
+      },
+      continuity_constraints: ['The silver compass remains in Mara’s left hand.'],
+    });
+    expect(characters[0]).toMatchObject({
+      name: 'Mara',
+      role: 'Protagonist',
+      background: 'A harbor courier raised by projection engineers.',
+      identity: { body: 'Compact athletic build', hair: 'Short black rain-soaked hair' },
+      wardrobe: [
+        {
+          garments: ['Weathered yellow oilskin coat', 'Charcoal knit layers'],
+          headwear: ['Dark wool watch cap'],
+          accessories: ['Silver compass', 'Canvas courier satchel'],
+        },
+      ],
+      review: { status: 'passed', reviewer: 'openmovie.creative_review_agent.v1' },
+    });
     expect(scenes[0]).toMatchObject({
       title: 'False Lightning',
       characters: [(characters[0] as { id: string }).id],
+      point_of_view: 'Mara subjective',
+      setting: {
+        spatial_layout: 'Long pier east-west; projector tower beyond the northern seawall.',
+      },
+      emotional_arc: { from: 'weary', to: 'suspicious' },
+      review: { status: 'passed' },
     });
     expect(shots[0]).toMatchObject({
       visual_description: 'Mara stands as lightning tears the painted sky.',
       action: 'She opens the compass.',
       dialogue: { text: 'That flash was wrong.' },
       characters: [(characters[0] as { id: string }).id],
+      story_process: 'False lightning reveals the first physical flaw in the city illusion.',
+      point_of_view: 'Mara subjective',
+      camera: { lens: '35mm anamorphic', angle: 'low eye-level' },
+      emotion: { start: 'weary', turn: 'suspicious', end: 'alarmed certainty' },
+      prompt_bundle: {
+        final_prompt:
+          'Cinematic rainy night harbor, Mara in a yellow oilskin coat, slow anamorphic push-in as false lightning tears the painted sky.',
+        continuity_notes: ['Compass in left hand', 'Yellow coat soaked by rain'],
+      },
+      review: { status: 'passed' },
     });
     await project.close();
   });

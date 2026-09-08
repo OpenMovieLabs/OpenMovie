@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildWaveform,
+  FfmpegImageTranscoder,
   FfmpegMediaAnalyzer,
   FfmpegTimelineRenderer,
   parseSceneTimes,
@@ -83,4 +84,21 @@ describe('media sampling', () => {
     expect((await stat(proxyPath)).size).toBeGreaterThan(0);
     expect(await analyzer.detectShotBoundaries(outputPath)).toEqual([]);
   }, 20_000);
+
+  it('creates bounded JPEG video references when FFmpeg is available', async () => {
+    const transcoder = new FfmpegImageTranscoder();
+    if (!(await transcoder.detect()).available) return;
+    const root = await mkdtemp(join(tmpdir(), 'openmovie-reference-'));
+    const image = join(root, 'frame.png');
+    await writeFile(
+      image,
+      Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64',
+      ),
+    );
+    const jpeg = await transcoder.referenceJpeg(image);
+    expect(jpeg.byteLength).toBeGreaterThan(0);
+    expect([...jpeg.slice(0, 2)]).toEqual([0xff, 0xd8]);
+  });
 });

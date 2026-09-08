@@ -14,6 +14,7 @@
 | 文档                                            | 作用                                         | 状态                    |
 | ----------------------------------------------- | -------------------------------------------- | ----------------------- |
 | [Technical Design](./TECHNICAL_DESIGN.md)       | 总体架构和模块设计                           | Implementation Baseline |
+| [Production Workflow](./PRODUCTION_WORKFLOW.md) | 创作真源、审查闭环与 Agent/API 一致性        | Implementation Baseline |
 | [Project Format](./PROJECT_FORMAT.md)           | YAML、SQLite、Object Store 与迁移            | Implementation Baseline |
 | [Protocol Contracts](./PROTOCOLS.md)            | IPC、Event、Tool、Agent 和 Provider Contract | Implementation Baseline |
 | [Security Design](./SECURITY.md)                | 威胁模型、Secret、权限和安全门禁             | Implementation Baseline |

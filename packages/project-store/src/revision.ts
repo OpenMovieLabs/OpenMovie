@@ -10,6 +10,7 @@ import {
   parseYaml,
   parseYamlDocument,
   projectManifestSchema,
+  propSchema,
   sceneSchema,
   serializeProjectManifest,
   shotSchema,
@@ -124,6 +125,8 @@ function validateMovieFile(path: string, content: string): void {
     parseYaml(content, assetManifestSchema);
   } else if (path.startsWith('characters/')) {
     parseYaml(content, characterSchema);
+  } else if (path.startsWith('props/')) {
+    parseYaml(content, propSchema);
   } else if (path.startsWith('scenes/')) {
     parseYaml(content, sceneSchema);
   } else if (path.startsWith('shots/')) {

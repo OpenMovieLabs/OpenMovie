@@ -36,6 +36,7 @@ function digest(content: string): string {
 
 export type CreateProjectOptions = {
   title: string;
+  description?: string;
   locale?: string;
 };
 
@@ -94,6 +95,7 @@ export class ProjectStore {
         root,
         join(root, 'story'),
         join(root, 'characters'),
+        join(root, 'props'),
         join(root, 'locations'),
         join(root, 'scenes'),
         join(root, 'shots'),
@@ -122,6 +124,7 @@ export class ProjectStore {
             briefSchema.parse({
               schema_version: SCHEMA_VERSION,
               title: options.title,
+              description: options.description ?? '',
               premise: '',
             }),
           ),

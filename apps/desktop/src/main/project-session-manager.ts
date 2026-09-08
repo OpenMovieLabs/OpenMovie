@@ -13,6 +13,23 @@ type ProjectSession = {
   root: string;
 };
 
+export async function openWithStaleLockTakeover<T>(
+  openProject: (takeoverStaleLock: boolean) => Promise<T>,
+  confirmTakeover: () => Promise<boolean>,
+): Promise<T> {
+  try {
+    return await openProject(false);
+  } catch (error) {
+    const code =
+      typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+    if (code !== 'PROJECT_LOCK_STALE') throw error;
+    if (!(await confirmTakeover())) {
+      throw new Error('Project opening was cancelled', { cause: error });
+    }
+    return openProject(true);
+  }
+}
+
 function projectRoot(value: unknown): string {
   if (
     typeof value !== 'object' ||
@@ -37,10 +54,11 @@ export class ProjectSessionManager {
   async create(
     path: string,
     title: string,
+    description?: string,
   ): Promise<{ client: ProjectCoreClient; result: unknown }> {
     return this.startProject(path, {
       method: 'project.create',
-      params: { path, title },
+      params: { path, title, ...(description === undefined ? {} : { description }) },
     });
   }
 

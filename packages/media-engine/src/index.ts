@@ -99,6 +99,86 @@ export class FfmpegFrameExtractor {
   }
 }
 
+export class FfmpegImageTranscoder {
+  constructor(private readonly executable = process.env.OPENMOVIE_FFMPEG_PATH || 'ffmpeg') {}
+
+  async detect(): Promise<{ available: boolean; version?: string }> {
+    try {
+      const output = await run(this.executable, ['-version']);
+      const version = output.split('\n')[0];
+      return { available: true, ...(version ? { version } : {}) };
+    } catch {
+      return { available: false };
+    }
+  }
+
+  async referenceJpeg(
+    inputPath: string,
+    signal?: AbortSignal,
+    maximumLongEdge = 1_536,
+    outputLimitBytes = 5 * 1024 * 1024,
+  ): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(maximumLongEdge) || maximumLongEdge < 256) {
+      throw new Error('Invalid reference-image size');
+    }
+    return runBuffer(
+      this.executable,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-i',
+        inputPath,
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale=min(${maximumLongEdge}\\,iw):-2`,
+        '-q:v',
+        '3',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ],
+      signal,
+      outputLimitBytes,
+    );
+  }
+
+  async storyboardOpeningFrameJpeg(
+    inputPath: string,
+    signal?: AbortSignal,
+    outputLimitBytes = 5 * 1024 * 1024,
+  ): Promise<Uint8Array> {
+    return runBuffer(
+      this.executable,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-nostdin',
+        '-i',
+        inputPath,
+        '-frames:v',
+        '1',
+        '-vf',
+        'crop=trunc(iw*0.22/2)*2:trunc(ih*0.28/2)*2:trunc(iw*0.02/2)*2:trunc(ih*0.10/2)*2,scale=min(1280\\,iw):-2',
+        '-q:v',
+        '3',
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ],
+      signal,
+      outputLimitBytes,
+    );
+  }
+}
+
 export class FfmpegMediaAnalyzer {
   constructor(
     private readonly executable = process.env.OPENMOVIE_FFMPEG_PATH || 'ffmpeg',

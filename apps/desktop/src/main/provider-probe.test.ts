@@ -43,4 +43,32 @@ describe('probeProvider', () => {
     expect(result).toMatchObject({ status: 'error', message: 'Connection failed or timed out.' });
     expect(JSON.stringify(result)).not.toContain('sk-secret-canary');
   });
+
+  it('validates VGenV credentials against the credits endpoint', async () => {
+    const fetcher = vi.fn((input: string, init: RequestInit) => {
+      void input;
+      void init;
+      return Promise.resolve(Response.json({ balance_micros: 1_000_000 }));
+    });
+    const result = await probeProvider(
+      {
+        ...profile,
+        id: 'vgenv',
+        label: 'VGenV',
+        baseUrl: 'https://api.vgenv.com/v1/',
+        protocol: 'http_video_jobs',
+        model: 'minimax/h3',
+        secretId: 'provider.vgenv',
+      },
+      'vgenv-secret-canary',
+      fetcher,
+    );
+
+    expect(result).toMatchObject({ status: 'ready', capabilities: ['video.generate'] });
+    expect(fetcher.mock.calls[0]?.[0]).toBe('https://api.vgenv.com/v1/credits');
+    expect(fetcher.mock.calls[0]?.[1]).toMatchObject({
+      method: 'GET',
+      headers: { authorization: 'Bearer vgenv-secret-canary' },
+    });
+  });
 });

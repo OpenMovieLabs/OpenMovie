@@ -232,6 +232,61 @@ const migrations = [
       DROP TABLE IF EXISTS branches;
     `,
   },
+  {
+    version: 11,
+    sql: `
+      ALTER TABLE takes ADD COLUMN target_type TEXT NOT NULL DEFAULT 'shot';
+      ALTER TABLE takes ADD COLUMN target_id TEXT;
+      UPDATE takes SET target_id = shot_id WHERE target_id IS NULL;
+      CREATE INDEX IF NOT EXISTS takes_target_created
+        ON takes(target_type, target_id, created_at DESC);
+    `,
+  },
+  {
+    version: 12,
+    sql: `
+      UPDATE takes
+      SET target_type = 'character', target_id = 'legacy_unassigned'
+      WHERE generation_json LIKE '%角色设定图%'
+         OR generation_json LIKE '%character design sheet%'
+         OR generation_json LIKE '%character turnaround%';
+    `,
+  },
+  {
+    version: 13,
+    sql: `
+      CREATE TABLE IF NOT EXISTS take_selections (
+        target_type TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        media_kind TEXT NOT NULL CHECK (media_kind IN ('image', 'video')),
+        take_id TEXT NOT NULL REFERENCES takes(id) ON DELETE CASCADE,
+        selected_at TEXT NOT NULL,
+        PRIMARY KEY(target_type, target_id, media_kind)
+      );
+      INSERT OR IGNORE INTO take_selections(target_type, target_id, media_kind, take_id, selected_at)
+      SELECT
+        takes.target_type,
+        takes.target_id,
+        CASE WHEN artifacts.mime_type LIKE 'video/%' THEN 'video' ELSE 'image' END,
+        takes.id,
+        takes.created_at
+      FROM takes
+      INNER JOIN artifacts ON artifacts.id = takes.artifact_id
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM takes AS newer
+        INNER JOIN artifacts AS newer_artifacts ON newer_artifacts.id = newer.artifact_id
+        WHERE newer.target_type = takes.target_type
+          AND newer.target_id = takes.target_id
+          AND CASE WHEN newer_artifacts.mime_type LIKE 'video/%' THEN 'video' ELSE 'image' END =
+              CASE WHEN artifacts.mime_type LIKE 'video/%' THEN 'video' ELSE 'image' END
+          AND (newer.created_at > takes.created_at OR
+               (newer.created_at = takes.created_at AND newer.id > takes.id))
+      );
+      CREATE INDEX IF NOT EXISTS take_selections_take
+        ON take_selections(take_id);
+    `,
+  },
 ] as const;
 
 export function openProjectDatabase(path: string, readonly = false): Database.Database {

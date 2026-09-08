@@ -52,6 +52,37 @@ function extractJsonObjects(text: string): string[] {
   return objects;
 }
 
+export function taskErrorSummary(
+  error: string | undefined,
+  locale: UiLocale,
+  task?: Pick<Task, 'steps'>,
+): string {
+  const isImageTimeout =
+    error?.includes('Codex image generation made no progress for 5 minutes') ||
+    (error?.includes('Codex call exceeded its 5-minute limit') &&
+      task?.steps.some((step) => step.kind === 'image.generate'));
+  if (isImageTimeout) {
+    return locale === 'zh-CN'
+      ? '当前图片生成连续 5 分钟没有取得进展，已停止本张生成。你可以重试本张或继续生成剩余资源。'
+      : 'This image made no progress for 5 minutes, so only this generation was stopped. Retry it or continue generating the remaining resources.';
+  }
+  if (error?.includes('Codex call exceeded its 5-minute limit')) {
+    return locale === 'zh-CN'
+      ? '本次 Codex 调用已达到 5 分钟上限并自动停止。你可以缩小任务范围后重试。'
+      : 'This Codex call reached the 5-minute limit and was stopped. Narrow the task and try again.';
+  }
+  const isCodexSandboxMismatch =
+    error?.includes('unknown variant `readOnly`') || error?.includes('expected one of `read-only`');
+  if (isCodexSandboxMismatch) {
+    return locale === 'zh-CN'
+      ? '本地 Codex 的协议参数不兼容。OpenMovie 已修复该问题，请重新发送任务。'
+      : 'The local Codex protocol parameters were incompatible. OpenMovie has fixed this; resend the task.';
+  }
+  return locale === 'zh-CN'
+    ? '任务没有完成。你可以检查模型设置后重新发送。'
+    : 'The task did not complete. Check the model settings and try again.';
+}
+
 export function taskResponseText(task: Task, locale: UiLocale): string | undefined {
   if (task.status !== 'succeeded') return undefined;
 
@@ -69,15 +100,19 @@ export function taskResponseText(task: Task, locale: UiLocale): string | undefin
     return summaryFromText(generatedText);
   }
 
-  if (task.steps.some((step) => step.kind === 'image.generate')) {
+  const imageSteps = task.steps.filter((step) => step.kind === 'image.generate');
+  if (imageSteps.length > 0) {
     return locale === 'zh-CN'
-      ? '图片已生成，并已保存到右侧资源区。'
-      : 'The image is ready and saved in Resources on the right.';
+      ? `${imageSteps.length} 张图片已生成，并已保存到右侧资源区。`
+      : `${imageSteps.length} image${imageSteps.length === 1 ? '' : 's'} ${
+          imageSteps.length === 1 ? 'is' : 'are'
+        } ready and saved in Resources on the right.`;
   }
-  if (task.steps.some((step) => step.kind === 'video.generate')) {
+  const videoSteps = task.steps.filter((step) => step.kind === 'video.generate');
+  if (videoSteps.length > 0) {
     return locale === 'zh-CN'
-      ? '视频已生成，并已保存到右侧资源区。'
-      : 'The video is ready and saved in Resources on the right.';
+      ? `${videoSteps.length} 段镜头视频已生成，并已保存到右侧资源区。`
+      : `${videoSteps.length} shot video${videoSteps.length === 1 ? '' : 's'} ${videoSteps.length === 1 ? 'is' : 'are'} ready and saved in Resources on the right.`;
   }
   if (task.steps.some((step) => step.kind === 'media.analyze')) {
     return locale === 'zh-CN' ? '媒体分析已完成。' : 'Media analysis is complete.';
@@ -92,4 +127,26 @@ export function visibleExecutionSteps(task: Task): Task['steps'] {
   return task.steps.filter(
     (step) => step.kind !== 'text.generate' && step.kind !== 'proposal.create_from_plan',
   );
+}
+
+export function completedVideoGenerationCount(task: Pick<Task, 'steps'>): number {
+  return task.steps.filter((step) => step.kind === 'video.generate' && step.status === 'succeeded')
+    .length;
+}
+
+export function taskElapsedText(
+  task: Pick<Task, 'status' | 'createdAt' | 'updatedAt'>,
+  nowMs = Date.now(),
+): string {
+  const startMs = Date.parse(task.createdAt);
+  const active =
+    task.status === 'queued' || task.status === 'planning' || task.status === 'running';
+  const endMs = active ? nowMs : Date.parse(task.updatedAt);
+  const totalSeconds = Math.max(0, Math.floor((endMs - startMs) / 1_000));
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  return hours > 0
+    ? `${String(hours)}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
 }

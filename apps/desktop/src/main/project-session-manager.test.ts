@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { CoreRequest } from './core-client.js';
-import { ProjectSessionManager, type ProjectCoreClient } from './project-session-manager.js';
+import {
+  ProjectSessionManager,
+  openWithStaleLockTakeover,
+  type ProjectCoreClient,
+} from './project-session-manager.js';
 
 type FakeClient = ProjectCoreClient & {
   id: number;
@@ -39,6 +43,14 @@ function fixture() {
 }
 
 describe('ProjectSessionManager', () => {
+  it('passes the movie title and description to project creation', async () => {
+    const { manager, clients } = fixture();
+    await manager.create('/movies/new', '蒙德冒险', '原神角色的温暖冒险故事');
+    expect(clients[0]?.requests).toContainEqual({
+      method: 'project.create',
+      params: { path: '/movies/new', title: '蒙德冒险', description: '原神角色的温暖冒险故事' },
+    });
+  });
   it('keeps one independent Core client per open project and reuses it when switching back', async () => {
     const { manager, clients, initializeClient } = fixture();
     const first = await manager.open('/movies/a', false);
@@ -91,5 +103,41 @@ describe('ProjectSessionManager', () => {
     );
     await expect(manager.open('/movies/a', false)).rejects.toThrow('locked');
     expect(failed.stopped).toBe(true);
+  });
+});
+
+describe('openWithStaleLockTakeover', () => {
+  it('retries a stale lock with takeover only after confirmation', async () => {
+    const staleLock = Object.assign(new Error('stale lock'), { code: 'PROJECT_LOCK_STALE' });
+    const openProject = vi
+      .fn<(takeoverStaleLock: boolean) => Promise<string>>()
+      .mockRejectedValueOnce(staleLock)
+      .mockResolvedValueOnce('opened');
+    const confirmTakeover = vi.fn(() => Promise.resolve(true));
+
+    await expect(openWithStaleLockTakeover(openProject, confirmTakeover)).resolves.toBe('opened');
+    expect(openProject).toHaveBeenNthCalledWith(1, false);
+    expect(openProject).toHaveBeenNthCalledWith(2, true);
+    expect(confirmTakeover).toHaveBeenCalledOnce();
+  });
+
+  it('does not take over when confirmation is declined', async () => {
+    const staleLock = Object.assign(new Error('stale lock'), { code: 'PROJECT_LOCK_STALE' });
+    const openProject = vi.fn(() => Promise.reject(staleLock));
+
+    await expect(
+      openWithStaleLockTakeover(openProject, () => Promise.resolve(false)),
+    ).rejects.toThrow('Project opening was cancelled');
+    expect(openProject).toHaveBeenCalledOnce();
+    expect(openProject).toHaveBeenCalledWith(false);
+  });
+
+  it('does not offer takeover for another lock error', async () => {
+    const activeLock = Object.assign(new Error('active lock'), { code: 'PROJECT_LOCKED' });
+    const openProject = vi.fn(() => Promise.reject(activeLock));
+    const confirmTakeover = vi.fn(() => Promise.resolve(true));
+
+    await expect(openWithStaleLockTakeover(openProject, confirmTakeover)).rejects.toBe(activeLock);
+    expect(confirmTakeover).not.toHaveBeenCalled();
   });
 });

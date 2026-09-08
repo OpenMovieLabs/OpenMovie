@@ -35,9 +35,14 @@ export async function probeProvider(
       profile.protocol === 'custom' ||
       profile.protocol === 'openai_responses' ||
       profile.protocol === 'openai_images';
-    const endpoint = isOpenAICompatible ? new URL('models', base) : new URL(base);
+    const isVgenv = profile.id === 'vgenv' || new URL(base).hostname === 'api.vgenv.com';
+    const endpoint = isOpenAICompatible
+      ? new URL('models', base)
+      : isVgenv
+        ? new URL('credits', base)
+        : new URL(base);
     const response = await fetcher(endpoint.toString(), {
-      method: profile.protocol === 'http_video_jobs' ? 'HEAD' : 'GET',
+      method: profile.protocol === 'http_video_jobs' && !isVgenv ? 'HEAD' : 'GET',
       redirect: 'manual',
       headers: { authorization: `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(10_000),

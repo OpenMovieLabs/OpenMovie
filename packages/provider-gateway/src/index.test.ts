@@ -397,4 +397,159 @@ describe('ProviderGateway', () => {
     expect(await provider.cancelVideo(job.id)).toMatchObject({ status: 'cancelled' });
     expect(calls.some((call) => call.url === 'https://cdn.example/movie.mp4')).toBe(true);
   });
+
+  it('adapts video requests to the VGenV API contract', async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const provider = new HttpVideoJobProvider({
+      id: 'vgenv',
+      baseUrl: 'https://api.vgenv.com/v1/',
+      apiKey: 'vgenv-secret-canary',
+      adapter: 'vgenv',
+      fetch: (input, init = {}) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        calls.push({ url, init });
+        if (init.method === 'POST') {
+          return Promise.resolve(Response.json({ id: 'video_123', status: 'queued' }));
+        }
+        if (init.method === 'DELETE')
+          return Promise.resolve(Response.json({ status: 'cancelled' }));
+        return Promise.resolve(Response.json({ id: 'video_123', status: 'running', progress: 25 }));
+      },
+    });
+
+    await provider.submitVideo({
+      model: 'minimax/h3',
+      prompt: 'A cinematic winter street',
+      mode: 'image_to_video',
+      tier: 'standard',
+      promptOptimization: 'raw',
+      durationSeconds: 18.4,
+      resolution: '768p',
+      firstFrameUrl: 'data:image/png;base64,AAAA',
+      extensions: { idempotencyKey: 'task_123' },
+    });
+    await provider.cancelVideo('video_123');
+
+    const create = calls[0];
+    expect(create?.url).toBe('https://api.vgenv.com/v1/videos');
+    expect(create?.init.headers).toMatchObject({
+      authorization: 'Bearer vgenv-secret-canary',
+      'idempotency-key': 'task_123',
+    });
+    const createBody = create?.init.body;
+    if (typeof createBody !== 'string') throw new Error('Expected a string request body');
+    expect(JSON.parse(createBody)).toEqual({
+      model: 'minimax/h3',
+      tier: 'standard',
+      prompt_optimization: { mode: 'raw' },
+      prompt: 'A cinematic winter street',
+      duration: 15,
+      aspect_ratio: '16:9',
+      resolution: '768p',
+      frame_images: [
+        {
+          type: 'image_url',
+          image_url: { url: 'data:image/png;base64,AAAA' },
+          frame_type: 'first_frame',
+        },
+      ],
+    });
+    expect(calls[1]).toMatchObject({
+      url: 'https://api.vgenv.com/v1/videos/video_123',
+      init: { method: 'DELETE' },
+    });
+  });
+
+  it('sends ordered reference images to VGenV without mixing frame images', async () => {
+    let requestBody: Record<string, unknown> = {};
+    const provider = new HttpVideoJobProvider({
+      id: 'vgenv',
+      baseUrl: 'https://api.vgenv.com/v1/',
+      apiKey: 'vgenv-secret-canary',
+      adapter: 'vgenv',
+      fetch: (_input, init) => {
+        if (typeof init?.body === 'string') {
+          requestBody = JSON.parse(init.body) as Record<string, unknown>;
+        }
+        return Promise.resolve(Response.json({ id: 'video_refs', status: 'queued' }));
+      },
+    });
+
+    await provider.submitVideo({
+      model: 'minimax/h3',
+      prompt: '  Animate the approved storyboard shot  ',
+      mode: 'text_to_video',
+      referenceImageUrls: ['data:image/png;base64,AAAA', 'data:image/webp;base64,BBBB'],
+    });
+
+    expect(requestBody.prompt).toBe('Animate the approved storyboard shot');
+    expect(requestBody).not.toHaveProperty('frame_images');
+    expect(requestBody.reference_images).toEqual([
+      { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+      { type: 'image_url', image_url: { url: 'data:image/webp;base64,BBBB' } },
+    ]);
+  });
+
+  it('rejects an oversized VGenV prompt before submitting a paid request', async () => {
+    let submitted = false;
+    const provider = new HttpVideoJobProvider({
+      id: 'vgenv',
+      baseUrl: 'https://api.vgenv.com/v1/',
+      apiKey: 'vgenv-secret-canary',
+      adapter: 'vgenv',
+      fetch: () => {
+        submitted = true;
+        return Promise.resolve(Response.json({ id: 'unexpected', status: 'queued' }));
+      },
+    });
+
+    await expect(
+      provider.submitVideo({
+        model: 'minimax/h3',
+        prompt: 'x'.repeat(30_001),
+        mode: 'text_to_video',
+      }),
+    ).rejects.toThrow('5–30000 characters');
+    expect(submitted).toBe(false);
+  });
+
+  it('explains a VGenV ingress 413 as an oversized reference-image request', async () => {
+    const provider = new HttpVideoJobProvider({
+      id: 'vgenv',
+      baseUrl: 'https://api.vgenv.com/v1/',
+      apiKey: 'vgenv-secret-canary',
+      adapter: 'vgenv',
+      fetch: () => Promise.resolve(new Response('Payload Too Large', { status: 413 })),
+    });
+
+    await expect(
+      provider.submitVideo({
+        model: 'minimax/h3',
+        prompt: 'Animate the approved storyboard shot',
+        mode: 'text_to_video',
+        referenceImageUrls: ['data:image/png;base64,AAAA'],
+      }),
+    ).rejects.toThrow('oversized reference-image request');
+  });
+
+  it('surfaces VGenV error codes without exposing credentials', async () => {
+    const provider = new HttpVideoJobProvider({
+      id: 'vgenv',
+      baseUrl: 'https://api.vgenv.com/v1/',
+      apiKey: 'vgenv-secret-canary',
+      adapter: 'vgenv',
+      fetch: () =>
+        Promise.resolve(
+          Response.json(
+            { code: 'insufficient_credits', message: 'Not enough credits' },
+            { status: 402 },
+          ),
+        ),
+    });
+
+    await expect(
+      provider.submitVideo({ model: 'minimax/h3', prompt: 'tests', mode: 'text_to_video' }),
+    ).rejects.toThrow('insufficient_credits: Not enough credits');
+  });
 });

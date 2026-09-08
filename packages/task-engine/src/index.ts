@@ -157,6 +157,28 @@ export class TaskEngine {
     return structuredClone(task);
   }
 
+  replaceSteps(taskId: string, steps: Array<Omit<TaskStep, 'id' | 'status' | 'attempt'>>): Task {
+    const task = this.requireTask(taskId);
+    if (task.status !== 'queued' && task.status !== 'failed' && task.status !== 'cancelled') {
+      throw new Error(`Cannot replace steps while task is ${task.status}`);
+    }
+    task.steps = steps.map((step) => ({
+      ...step,
+      id: createId('step'),
+      status: 'pending',
+      attempt: 0,
+    }));
+    delete task.error;
+    if (task.status === 'failed' || task.status === 'cancelled') {
+      this.transition(task, 'queued');
+    } else {
+      this.touch(task);
+      this.persistence.saveTask(task);
+    }
+    this.emit(task.id, 'task.steps_replaced', { count: task.steps.length });
+    return structuredClone(task);
+  }
+
   list(): Task[] {
     return [...this.tasks.values()].map((task) => structuredClone(task));
   }
@@ -194,44 +216,26 @@ export class TaskEngine {
     this.controllers.set(taskId, controller);
 
     try {
-      for (const step of task.steps) {
+      for (let index = 0; index < task.steps.length; index += 1) {
+        const step = task.steps[index];
+        if (!step) continue;
         if (controller.signal.aborted) throw new DOMException('Task cancelled', 'AbortError');
         if (step.status === 'succeeded') continue;
-        const handler = this.handlers.get(step.kind);
-        if (!handler) throw new Error(`No handler registered for step kind: ${step.kind}`);
-        step.status = 'running';
-        step.attempt += 1;
-        this.touch(task);
-        this.persistence.saveTask(task);
-        this.emit(task.id, 'step.started', {
-          stepId: step.id,
-          kind: step.kind,
-          attempt: step.attempt,
-        });
-        try {
-          step.output = await handler(step.input, {
-            signal: controller.signal,
-            task,
-            step,
-            checkpoint: (output) => {
-              step.output = structuredClone(output);
-              this.touch(task);
-              this.persistence.saveTask(task);
-              this.emit(task.id, 'step.checkpointed', { stepId: step.id });
-            },
-          });
-          step.status = 'succeeded';
-          delete step.error;
-          this.touch(task);
-          this.persistence.saveTask(task);
-          this.emit(task.id, 'step.succeeded', { stepId: step.id });
-        } catch (error) {
-          if (controller.signal.aborted) throw error;
-          step.status = 'failed';
-          step.error = error instanceof Error ? error.message : String(error);
-          this.touch(task);
-          this.persistence.saveTask(task);
-          throw error;
+        const concurrency = mediaStepConcurrency(step);
+        if (concurrency > 1) {
+          const batch: TaskStep[] = [];
+          for (
+            let batchIndex = index;
+            batchIndex < task.steps.length && task.steps[batchIndex]?.kind === step.kind;
+            batchIndex += 1
+          ) {
+            const candidate = task.steps[batchIndex];
+            if (candidate && candidate.status !== 'succeeded') batch.push(candidate);
+            index = batchIndex;
+          }
+          await this.executeConcurrentSteps(task, batch, controller, concurrency);
+        } else {
+          await this.executeStep(task, step, controller);
         }
       }
       this.transition(task, 'succeeded');
@@ -248,6 +252,76 @@ export class TaskEngine {
       this.controllers.delete(taskId);
     }
     return structuredClone(task);
+  }
+
+  private async executeConcurrentSteps(
+    task: Task,
+    steps: TaskStep[],
+    controller: AbortController,
+    concurrency: number,
+  ): Promise<void> {
+    let cursor = 0;
+    let firstError: unknown;
+    const workers = Array.from({ length: Math.min(concurrency, steps.length) }, async () => {
+      while (!firstError && !controller.signal.aborted) {
+        const step = steps[cursor];
+        cursor += 1;
+        if (!step) return;
+        try {
+          await this.executeStep(task, step, controller);
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (firstError) {
+      throw firstError instanceof Error ? firstError : new Error('Concurrent media step failed');
+    }
+    if (controller.signal.aborted) throw new DOMException('Task cancelled', 'AbortError');
+  }
+
+  private async executeStep(
+    task: Task,
+    step: TaskStep,
+    controller: AbortController,
+  ): Promise<void> {
+    const handler = this.handlers.get(step.kind);
+    if (!handler) throw new Error(`No handler registered for step kind: ${step.kind}`);
+    step.status = 'running';
+    step.attempt += 1;
+    this.touch(task);
+    this.persistence.saveTask(task);
+    this.emit(task.id, 'step.started', {
+      stepId: step.id,
+      kind: step.kind,
+      attempt: step.attempt,
+    });
+    try {
+      step.output = await handler(step.input, {
+        signal: controller.signal,
+        task,
+        step,
+        checkpoint: (output) => {
+          step.output = structuredClone(output);
+          this.touch(task);
+          this.persistence.saveTask(task);
+          this.emit(task.id, 'step.checkpointed', { stepId: step.id });
+        },
+      });
+      step.status = 'succeeded';
+      delete step.error;
+      this.touch(task);
+      this.persistence.saveTask(task);
+      this.emit(task.id, 'step.succeeded', { stepId: step.id });
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      step.status = 'failed';
+      step.error = error instanceof Error ? error.message : String(error);
+      this.touch(task);
+      this.persistence.saveTask(task);
+      throw error;
+    }
   }
 
   cancel(taskId: string): Task {
@@ -299,4 +373,11 @@ export class TaskEngine {
       createdAt: new Date().toISOString(),
     });
   }
+}
+
+function mediaStepConcurrency(step: TaskStep): number {
+  if (step.kind !== 'image.generate' && step.kind !== 'video.generate') return 1;
+  const requested = step.input.concurrency;
+  if (typeof requested !== 'number' || !Number.isFinite(requested)) return 1;
+  return Math.max(1, Math.min(10, Math.floor(requested)));
 }

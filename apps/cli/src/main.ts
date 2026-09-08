@@ -297,7 +297,7 @@ async function createContinuityExample(
             expectedRevisionId: revisionId,
             authorId: 'example_seed',
           });
-          revisionId = selected.revisionId;
+          revisionId = selected.revisionId ?? revisionId;
         }
       }
     }

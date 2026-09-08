@@ -8,10 +8,12 @@ import {
   type CoreResponse,
 } from '@openmovie/contracts';
 
+import { writeProcessOutput } from './process-output.js';
+
 type PendingRequest = {
   resolve: (response: CoreResponse) => void;
   reject: (error: Error) => void;
-  timeout: NodeJS.Timeout;
+  timeout?: NodeJS.Timeout;
 };
 
 type WithoutId<T> = T extends unknown ? Omit<T, 'id'> : never;
@@ -36,24 +38,37 @@ export class CoreClient {
     });
     this.child = child;
 
-    child.stdout?.on('data', (chunk: Buffer) => process.stdout.write(`[core] ${chunk.toString()}`));
-    child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[core] ${chunk.toString()}`));
+    child.stdout?.on('data', (chunk: Buffer) =>
+      writeProcessOutput('stdout', `[core] ${chunk.toString()}`),
+    );
+    child.stderr?.on('data', (chunk: Buffer) =>
+      writeProcessOutput('stderr', `[core] ${chunk.toString()}`),
+    );
     child.on('message', (message: unknown) => this.receive(message));
     child.on('exit', (code, signal) => {
-      const reason = new Error(
-        `OpenMovie Core exited (code=${String(code)}, signal=${signal ?? 'none'})`,
+      this.failChild(
+        child,
+        new Error(`OpenMovie Core exited (code=${String(code)}, signal=${signal ?? 'none'})`),
       );
-      this.child = undefined;
-      for (const request of this.pending.values()) {
-        clearTimeout(request.timeout);
-        request.reject(reason);
-      }
-      this.pending.clear();
     });
+    child.on('error', (error) =>
+      this.failChild(
+        child,
+        new Error(`OpenMovie Core process error: ${error.message}`, { cause: error }),
+      ),
+    );
 
     await new Promise<void>((resolve, reject) => {
-      child.once('spawn', resolve);
-      child.once('error', reject);
+      const onSpawn = () => {
+        child.off('error', onStartError);
+        resolve();
+      };
+      const onStartError = (error: Error) => {
+        child.off('spawn', onSpawn);
+        reject(error);
+      };
+      child.once('spawn', onSpawn);
+      child.once('error', onStartError);
     });
   }
 
@@ -61,14 +76,31 @@ export class CoreClient {
     if (!this.child?.connected) throw new Error('OpenMovie Core is not connected');
 
     const id = randomUUID();
+    const child = this.child;
     const response = await new Promise<CoreResponse>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Core request timed out: ${command.method}`));
-      }, timeoutMs);
+      const timeout =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.pending.delete(id);
+              reject(new Error(`Core request timed out: ${command.method}`));
+            }, timeoutMs)
+          : undefined;
 
-      this.pending.set(id, { resolve, reject, timeout });
-      this.child?.send({ ...command, id });
+      this.pending.set(id, { resolve, reject, ...(timeout ? { timeout } : {}) });
+      try {
+        child.send({ ...command, id }, (error) => {
+          if (!error) return;
+          this.failChild(
+            child,
+            new Error(`Failed to send Core request: ${command.method}`, { cause: error }),
+          );
+        });
+      } catch (error) {
+        this.failChild(
+          child,
+          new Error(`Failed to send Core request: ${command.method}`, { cause: error }),
+        );
+      }
     });
 
     if (!response.ok) throw this.toError(response.error);
@@ -76,20 +108,22 @@ export class CoreClient {
   }
 
   stop(): void {
-    this.child?.kill();
+    const child = this.child;
     this.child = undefined;
+    this.rejectPending(new Error('OpenMovie Core stopped'));
+    child?.kill();
   }
 
   private receive(message: unknown): void {
     const parsed = coreResponseSchema.safeParse(message);
     if (!parsed.success) {
-      process.stderr.write(`[core] Invalid response: ${parsed.error.message}\n`);
+      writeProcessOutput('stderr', `[core] Invalid response: ${parsed.error.message}\n`);
       return;
     }
 
     const request = this.pending.get(parsed.data.id);
     if (!request) return;
-    clearTimeout(request.timeout);
+    if (request.timeout) clearTimeout(request.timeout);
     this.pending.delete(parsed.data.id);
     request.resolve(parsed.data);
   }
@@ -99,5 +133,19 @@ export class CoreClient {
       code: error.code,
       retryable: error.retryable,
     });
+  }
+
+  private failChild(child: ChildProcess, reason: Error): void {
+    if (this.child !== child) return;
+    this.child = undefined;
+    this.rejectPending(reason);
+  }
+
+  private rejectPending(reason: Error): void {
+    for (const request of this.pending.values()) {
+      if (request.timeout) clearTimeout(request.timeout);
+      request.reject(reason);
+    }
+    this.pending.clear();
   }
 }
