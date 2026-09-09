@@ -6,6 +6,7 @@ import {
   completedVideoGenerationCount,
   taskErrorSummary,
   taskElapsedText,
+  taskSkillActivity,
   taskResponseText,
   visibleExecutionSteps,
 } from './task-presentation.js';
@@ -22,6 +23,23 @@ const task = (overrides: Partial<Task>): Task => ({
 });
 
 describe('task presentation', () => {
+  it('shows the H3 writing phase separately from video generation', () => {
+    const step: Task['steps'][number] = {
+      id: 'video-1',
+      kind: 'video.generate',
+      title: 'Generate video 1/2',
+      input: {},
+      status: 'running',
+      attempt: 1,
+      output: { phase: 'h3.prompt-writing' },
+    };
+    expect(taskSkillActivity(step, 'zh-CN')).toContain('正在编写提示词');
+    expect(
+      taskSkillActivity({ ...step, output: { phase: 'video.ready' } }, 'zh-CN'),
+    ).toBeUndefined();
+    expect(taskSkillActivity({ ...step, status: 'failed' }, 'zh-CN')).toBeUndefined();
+    expect(taskErrorSummary('H3 skill 改写改变了台词', 'zh-CN')).toContain('该镜头尚未提交');
+  });
   it('distinguishes an image inactivity timeout from a bounded planning timeout', () => {
     expect(
       taskErrorSummary(

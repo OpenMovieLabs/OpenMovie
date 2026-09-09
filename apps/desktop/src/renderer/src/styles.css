@@ -2429,6 +2429,73 @@ textarea:focus-visible {
   backdrop-filter: blur(6px);
 }
 
+.image-expand-button {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.image-lightbox {
+  width: 96vw;
+  height: 92vh;
+  max-width: 96vw;
+  max-height: 92vh;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #494d45;
+  border-radius: 12px;
+  color: #f1f2ef;
+  background: #111312;
+}
+
+.image-lightbox::backdrop {
+  background: rgb(0 0 0 / 82%);
+}
+.image-lightbox-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 56px;
+  padding: 0 14px;
+  border-bottom: 1px solid #343830;
+}
+.image-lightbox-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.image-lightbox-toolbar button {
+  display: grid;
+  place-items: center;
+  min-width: 36px;
+  height: 36px;
+  padding: 4px 8px;
+}
+.image-lightbox-canvas {
+  display: flex;
+  height: calc(100% - 56px);
+  overflow: auto;
+  padding: 12px;
+  box-sizing: border-box;
+}
+.image-lightbox-canvas img {
+  display: block;
+  flex: none;
+  margin: auto;
+  max-width: none;
+  height: auto;
+}
+.image-lightbox-canvas.fit img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 .dialog {
   position: relative;
   width: min(440px, 100%);

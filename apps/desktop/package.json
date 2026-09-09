@@ -57,7 +57,8 @@
         "to": "core",
         "filter": [
           "main.cjs",
-          "main.cjs.map"
+          "main.cjs.map",
+          "skills/**/*"
         ]
       },
       {

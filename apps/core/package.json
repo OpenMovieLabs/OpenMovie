@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/main.cjs",
   "scripts": {
-    "build": "tsup src/main.ts --format cjs --platform node --target node22 --clean --sourcemap && node ../../scripts/copy-sqlite-binding.mjs dist",
+    "build": "tsup src/main.ts --format cjs --platform node --target node22 --clean --sourcemap && node ../../scripts/copy-sqlite-binding.mjs dist && node ../../scripts/copy-h3-skill.mjs",
     "clean": "rimraf dist",
     "dev": "tsx watch src/main.ts",
     "start": "node dist/main.cjs",

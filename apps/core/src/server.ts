@@ -59,6 +59,13 @@ import type { StoredObject, TakeRecord } from '@openmovie/project-store';
 import { loadDevelopmentPlugin } from '@openmovie/plugin-sdk';
 import packageMetadata from '../package.json' with { type: 'json' };
 import {
+  h3PromptOutputSchema,
+  h3SkillRevision,
+  rewriteH3Prompt,
+  recoverH3Prompt,
+  usesH3Model,
+} from './h3-prompt-skill.js';
+import {
   canShareStoryboardHandoff,
   cameraPlanInstruction,
   dialogueLanguage,
@@ -969,6 +976,10 @@ export class CoreServer {
       if (!provider.submitVideo || !provider.getVideoJob || !provider.collectVideo) {
         throw new Error(`Provider cannot generate videos: ${providerId}`);
       }
+      const checkpointState =
+        context.step.output && typeof context.step.output === 'object'
+          ? (context.step.output as Record<string, unknown>)
+          : {};
       const checkpoint =
         typeof context.step.output === 'object' &&
         context.step.output !== null &&
@@ -998,13 +1009,18 @@ export class CoreServer {
       const promptOptimization = targetShotId ? generationProfile.promptOptimization : 'auto';
       const storedPrompt =
         typeof input.prompt === 'string' ? input.prompt.trim() : context.task.goal.trim();
-      const requestedReferenceTakeIds = targetShotId
-        ? await videoReferenceTakeIds(project, targetShotId)
-        : Array.isArray(input.referenceTakeIds)
-          ? input.referenceTakeIds.filter(
-              (value): value is string => typeof value === 'string' && value.length > 0,
+      const requestedReferenceTakeIds =
+        checkpoint && Array.isArray(checkpointState.referenceTakeIds)
+          ? checkpointState.referenceTakeIds.filter(
+              (value): value is string => typeof value === 'string',
             )
-          : [];
+          : targetShotId
+            ? await videoReferenceTakeIds(project, targetShotId)
+            : Array.isArray(input.referenceTakeIds)
+              ? input.referenceTakeIds.filter(
+                  (value): value is string => typeof value === 'string' && value.length > 0,
+                )
+              : [];
       const referenceTakeIds = selectVideoReferenceTakeIdsBySize(
         requestedReferenceTakeIds.map((takeId) => {
           const take = project.media.getTake(takeId);
@@ -1016,20 +1032,26 @@ export class CoreServer {
         }),
       );
       const model = typeof input.model === 'string' ? input.model : 'fake-video-v1';
-      const prompt = targetShotId
-        ? await videoGenerationPrompt(project, context.task.goal, targetShotId, {
-            providerId,
-            model,
-            referenceTakeIds,
-          })
-        : storedPrompt.length > videoPromptSoftLimit
-          ? await videoGenerationPrompt(project, context.task.goal, undefined, {
-              providerId,
-              model,
-              referenceTakeIds,
-            })
-          : storedPrompt;
-      if (targetShotId) {
+      let prompt =
+        checkpoint && typeof checkpointState.prompt === 'string'
+          ? checkpointState.prompt
+          : targetShotId
+            ? await videoGenerationPrompt(project, context.task.goal, targetShotId, {
+                providerId,
+                model,
+                referenceTakeIds,
+              })
+            : storedPrompt.length > videoPromptSoftLimit
+              ? await videoGenerationPrompt(project, context.task.goal, undefined, {
+                  providerId,
+                  model,
+                  referenceTakeIds,
+                })
+              : storedPrompt;
+      if (
+        targetShotId &&
+        !(checkpoint && checkpointState.promptSkill && typeof checkpointState.prompt === 'string')
+      ) {
         assertVideoGenerationRequest(
           prompt,
           referenceTakeIds.map((takeId) => project.media.getTake(takeId).target),
@@ -1041,6 +1063,128 @@ export class CoreServer {
           job = await provider.getVideoJob(checkpoint, context.signal);
         } catch {
           job = undefined;
+        }
+      }
+      const savedOutput = checkpointState;
+      let promptSkill = savedOutput.promptSkill;
+      const promptPlannerProviderId =
+        typeof input.promptPlannerProviderId === 'string'
+          ? input.promptPlannerProviderId
+          : 'harness:codex';
+      const promptPlannerModel =
+        typeof input.promptPlannerModel === 'string'
+          ? input.promptPlannerModel
+          : defaultCodexPlanningModel;
+      const skillEnabled = Boolean(
+        targetShotId && usesH3Model(model) && promptPlannerProviderId !== 'fake',
+      );
+      const promptSourceHash =
+        checkpoint && typeof savedOutput.promptSourceHash === 'string'
+          ? savedOutput.promptSourceHash
+          : createHash('sha256')
+              .update(
+                JSON.stringify({
+                  prompt,
+                  model,
+                  referenceTakeIds,
+                  promptPlannerProviderId,
+                  promptPlannerModel,
+                  skill: h3SkillRevision,
+                }),
+              )
+              .digest('hex');
+      if (job && typeof savedOutput.prompt === 'string') {
+        // A resumed provider job must retain the prompt actually submitted.
+        prompt = savedOutput.prompt;
+      } else if (!job && skillEnabled) {
+        if (
+          savedOutput.promptSourceHash === promptSourceHash &&
+          typeof savedOutput.prompt === 'string' &&
+          savedOutput.promptSkill
+        ) {
+          prompt = savedOutput.prompt;
+        } else {
+          const recoveredPrompt = recoverH3Prompt(
+            { baseline: prompt, referenceCount: referenceTakeIds.length, durationSeconds },
+            savedOutput.promptDiagnostic,
+          );
+          await this.assertProviderPolicy(
+            project,
+            promptPlannerProviderId,
+            context.task.approvedAt !== undefined || input.userAuthorized === true,
+          );
+          context.checkpoint({
+            ...savedOutput,
+            phase: 'h3.prompt-writing',
+            promptSkill: { name: 'h3-prompt-writing', status: 'running' },
+          });
+          const signal = AbortSignal.any([context.signal, AbortSignal.timeout(codexTurnTimeoutMs)]);
+          const rewritten = await rewriteH3Prompt(
+            { baseline: prompt, referenceCount: referenceTakeIds.length, durationSeconds },
+            async (instructions) => {
+              if (recoveredPrompt !== undefined) return JSON.stringify({ prompt: recoveredPrompt });
+              if (promptPlannerProviderId === 'harness:codex') {
+                return (
+                  await this.codex.runTurn({
+                    cwd: project.root,
+                    text: instructions,
+                    model: codexPlanningModel(promptPlannerModel),
+                    effort: defaultCodexPlanningEffort,
+                    outputSchema: h3PromptOutputSchema,
+                    timeoutMs: codexTurnTimeoutMs,
+                    signal,
+                  })
+                ).text;
+              }
+              if (promptPlannerProviderId === 'harness:claude_code') {
+                return (
+                  await this.claude.runTurn({
+                    cwd: project.root,
+                    text: instructions,
+                    timeoutMs: codexTurnTimeoutMs,
+                    signal,
+                  })
+                ).text;
+              }
+              const planner = this.providers.get(promptPlannerProviderId);
+              if (!planner.generateText) throw new Error('所选文本服务不支持 H3 提示词改写。');
+              const generated = await planner.generateText({
+                model: promptPlannerModel,
+                messages: [{ role: 'user', content: instructions }],
+                signal,
+              });
+              project.usage.record({
+                taskId: context.task.id,
+                providerId: promptPlannerProviderId,
+                modelId: generated.model,
+                capability: 'text.generate',
+                requestHash: createHash('sha256').update(instructions).digest('hex'),
+                ...(generated.usage ? { usage: generated.usage } : {}),
+              });
+              return generated.text;
+            },
+            (diagnostic) =>
+              context.checkpoint({
+                phase: 'h3.validation-failed',
+                promptSkill: { name: 'h3-prompt-writing', status: 'failed' },
+                promptDiagnostic: diagnostic,
+              }),
+          );
+          prompt = rewritten.prompt;
+          promptSkill = {
+            ...rewritten.skill,
+            ...(recoveredPrompt !== undefined ? { recoveredFromDiagnostic: true } : {}),
+            plannerProviderId: promptPlannerProviderId,
+            plannerModel: promptPlannerModel,
+            status: 'completed',
+          };
+          context.checkpoint({
+            phase: 'video.ready',
+            prompt,
+            promptSkill,
+            promptSourceHash,
+            referenceTakeIds,
+          });
         }
       }
       if (!job) {
@@ -1082,7 +1226,14 @@ export class CoreServer {
           extensions: { idempotencyKey: `${context.task.id}:${context.step.id}` },
           signal: context.signal,
         });
-        context.checkpoint({ providerJobId: job.id, providerId });
+        context.checkpoint({
+          providerJobId: job.id,
+          providerId,
+          prompt,
+          promptSkill,
+          promptSourceHash,
+          referenceTakeIds,
+        });
       }
       try {
         for (let attempt = 0; ['queued', 'running'].includes(job.status); attempt += 1) {
@@ -1123,6 +1274,7 @@ export class CoreServer {
           tier: generationProfile.tier,
           resolution: generationProfile.resolution,
           promptOptimization,
+          ...(promptSkill ? { promptSkill } : {}),
           ...(referenceTakeIds.length > 0 ? { referenceTakeIds } : {}),
         },
       });
@@ -1950,6 +2102,12 @@ export class CoreServer {
               input: {
                 ...step.input,
                 concurrency: command.params.mediaConcurrency,
+                ...(step.kind === 'video.generate'
+                  ? {
+                      promptPlannerProviderId: command.params.plannerProviderId,
+                      promptPlannerModel: command.params.plannerModel,
+                    }
+                  : {}),
               },
             }));
         const task = this.tasks.create(command.params.goal, taskSteps, {

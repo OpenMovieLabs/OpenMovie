@@ -57,6 +57,11 @@ export function taskErrorSummary(
   locale: UiLocale,
   task?: Pick<Task, 'steps'>,
 ): string {
+  if (error?.includes('H3 skill') || error?.includes('H3 官方提示词')) {
+    return locale === 'zh-CN'
+      ? '官方 H3 提示词改写未通过检查，该镜头尚未提交视频生成。请查看技术详情后重试。'
+      : 'The official H3 prompt rewrite did not pass validation. This shot was not submitted; inspect the details and retry.';
+  }
   const isImageTimeout =
     error?.includes('Codex image generation made no progress for 5 minutes') ||
     (error?.includes('Codex call exceeded its 5-minute limit') &&
@@ -81,6 +86,19 @@ export function taskErrorSummary(
   return locale === 'zh-CN'
     ? '任务没有完成。你可以检查模型设置后重新发送。'
     : 'The task did not complete. Check the model settings and try again.';
+}
+
+export function taskSkillActivity(
+  step: Task['steps'][number],
+  locale: UiLocale,
+): string | undefined {
+  return step.kind === 'video.generate' &&
+    step.status === 'running' &&
+    record(step.output)?.phase === 'h3.prompt-writing'
+    ? locale === 'zh-CN'
+      ? '官方 H3 Skill 正在编写提示词…'
+      : 'Official H3 skill is writing the prompt…'
+    : undefined;
 }
 
 export function taskResponseText(task: Task, locale: UiLocale): string | undefined {

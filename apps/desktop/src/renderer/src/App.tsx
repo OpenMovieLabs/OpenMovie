@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useImageViewer } from './image-viewer.js';
 import {
   Aperture,
   Bot,
@@ -83,6 +84,7 @@ import {
 import {
   completedVideoGenerationCount,
   taskErrorSummary,
+  taskSkillActivity,
   taskElapsedText,
   taskResponseText,
   visibleExecutionSteps,
@@ -174,13 +176,18 @@ function ArtifactPreview({
   legacyLabel,
   controls = false,
   altLabel,
+  expandable = false,
+  locale = 'zh-CN',
 }: {
   take?: TakeRecord | undefined;
   emptyLabel: string;
   legacyLabel: string;
   controls?: boolean;
   altLabel?: string;
+  expandable?: boolean;
+  locale?: UiLocale;
 }): React.JSX.Element {
+  const openImage = useImageViewer();
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [take?.id]);
   const url = take ? artifactUrl(take.artifact.objectUri) : undefined;
@@ -195,7 +202,20 @@ function ArtifactPreview({
     );
   }
   if (take.artifact.mimeType.startsWith('image/')) {
-    return <img src={url} alt={altLabel ?? takeLabel(take)} onError={() => setFailed(true)} />;
+    const title = (altLabel ?? takeLabel(take)).slice(0, 160);
+    const image = <img src={url} alt={title} onError={() => setFailed(true)} />;
+    return expandable || controls ? (
+      <button
+        type="button"
+        className="image-expand-button"
+        aria-label={locale === 'zh-CN' ? '放大图片' : 'Enlarge image'}
+        onClick={() => openImage({ src: url, title, locale })}
+      >
+        {image}
+      </button>
+    ) : (
+      image
+    );
   }
   if (take.artifact.mimeType.startsWith('video/')) {
     return (
@@ -304,6 +324,7 @@ function applicationErrorText(error: string, locale: UiLocale): string {
 }
 
 export function App(): React.JSX.Element {
+  const openImage = useImageViewer();
   const initialized = useRef(false);
   const threadEnd = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
@@ -1235,6 +1256,18 @@ export function App(): React.JSX.Element {
     if (missingStage) configureGenerationForStage(missingStage);
   };
 
+  const selectMediaTake = (take: TakeRecord) => {
+    setSelection({ kind: 'take', item: take });
+    const src = artifactUrl(take.artifact.objectUri);
+    if (
+      src &&
+      take.artifact.mimeType.startsWith('image/') &&
+      !(take.provider.providerId === 'fake' && take.artifact.byteSize <= 100)
+    ) {
+      openImage({ src, title: takePreviewLabel(take).slice(0, 160), locale: uiLocale });
+    }
+  };
+
   return (
     <div className="studio-shell" aria-busy={busy}>
       <aside className="project-sidebar">
@@ -1636,7 +1669,10 @@ export function App(): React.JSX.Element {
                                       {step.status === 'failed' && <CircleAlert size={10} />}
                                       {step.status === 'cancelled' && <X size={10} />}
                                     </span>
-                                    <span>{taskStepText(step.title, uiLocale)}</span>
+                                    <span>
+                                      {taskSkillActivity(step, uiLocale) ??
+                                        taskStepText(step.title, uiLocale)}
+                                    </span>
                                   </div>
                                 ))}
                               </div>
@@ -2171,7 +2207,7 @@ export function App(): React.JSX.Element {
                         <button
                           key={take.id}
                           className="media-card"
-                          onClick={() => setSelection({ kind: 'take', item: take })}
+                          onClick={() => selectMediaTake(take)}
                         >
                           <div className="media-preview">
                             <ArtifactPreview
@@ -2208,7 +2244,7 @@ export function App(): React.JSX.Element {
                         <button
                           key={take.id}
                           className="media-card"
-                          onClick={() => setSelection({ kind: 'take', item: take })}
+                          onClick={() => selectMediaTake(take)}
                         >
                           <div className="media-preview">
                             <ArtifactPreview
@@ -2246,7 +2282,7 @@ export function App(): React.JSX.Element {
                           <button
                             key={take.id}
                             className="media-card"
-                            onClick={() => setSelection({ kind: 'take', item: take })}
+                            onClick={() => selectMediaTake(take)}
                           >
                             <div className="media-preview">
                               <ArtifactPreview
@@ -2303,11 +2339,9 @@ export function App(): React.JSX.Element {
                                 : 'storyboard-card'
                             }
                             onClick={() =>
-                              setSelection(
-                                storyboardTake
-                                  ? { kind: 'take', item: storyboardTake }
-                                  : { kind: 'shot', item: shot },
-                              )
+                              storyboardTake
+                                ? selectMediaTake(storyboardTake)
+                                : setSelection({ kind: 'shot', item: shot })
                             }
                           >
                             <div className="storyboard-preview">
@@ -2353,7 +2387,7 @@ export function App(): React.JSX.Element {
                         <button
                           key={take.id}
                           className="media-card"
-                          onClick={() => setSelection({ kind: 'take', item: take })}
+                          onClick={() => selectMediaTake(take)}
                         >
                           <div className="media-preview">
                             <ArtifactPreview
@@ -3032,6 +3066,7 @@ function ResourceInspector({
           <ArtifactPreview
             take={take}
             altLabel={takePreviewLabel(take)}
+            locale={locale}
             emptyLabel={text('预览不可用', 'Preview unavailable')}
             legacyLabel={text(
               '旧版演示占位图，请重新生成',
@@ -3168,6 +3203,8 @@ function ResourceInspector({
         <div className="inspector-media shot-inspector-media">
           <ArtifactPreview
             take={storyboardTake}
+            expandable
+            locale={locale}
             emptyLabel={text('尚未生成分镜图', 'No storyboard image yet')}
             legacyLabel={text(
               '旧版演示占位图，请重新生成',
